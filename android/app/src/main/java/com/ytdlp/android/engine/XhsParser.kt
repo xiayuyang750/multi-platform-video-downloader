@@ -57,13 +57,19 @@ object XhsParser {
         val images = note.optJSONArray("imageList") ?: JSONArray()
         for (i in 0 until images.length()) {
             val img = images.optJSONObject(i) ?: continue
-            val url = imageUrl(img)
+            // 原图优先：fileId 是上传者原始对象 key，sns-img CDN 直接按 key 返回原始文件。
+            // 实测普通笔记 1290×1711，实况合集 3024×4032。H5 的 urlDefault/url
+            // 只是 1080 展示图，分辨率更低。
+            val fallback = imageUrl(img)
+            val url = originalUrl(img).ifBlank { fallback }
             if (url.isBlank()) continue
             val live = liveUrl(img)
             if (live.isNotBlank()) liveCount++
             if (cover.isBlank()) cover = url
             media.put(JSONObject().apply {
                 put("url", url)
+                // 原图链路万一失效，下载时会自动回退到这张展示图
+                if (fallback.isNotBlank() && fallback != url) put("fallback", fallback)
                 put("width", img.optInt("width"))
                 put("height", img.optInt("height"))
                 put("live", live)
@@ -126,6 +132,24 @@ object XhsParser {
             }
         }
         return ""
+    }
+
+    /**
+     * 上传者原始文件直链。
+     *
+     * `imageList[i].fileId` 是对象存储里的原始 key（例如
+     * `notes_pre_post/1040g3k8...`），`sns-img-qc.xhscdn.com/<fileId>`
+     * 直接返回原图，不需要登录、不需要签名。实测三条笔记均 200：
+     *   · 普通图文 1290×1711 → 280 KB
+     *   · 视频笔记封面 1080×1920
+     *   · 实况合集 3024×4032 → 单张 12 MB 左右
+     * 没有 fileId（或已经是完整 URL）时返回空串，由调用方退回展示图。
+     */
+    private fun originalUrl(img: JSONObject): String {
+        val fid = img.optString("fileId").trim()
+        if (fid.isBlank()) return ""
+        if (fid.startsWith("http://") || fid.startsWith("https://")) return fid
+        return "https://sns-img-qc.xhscdn.com/" + fid.trimStart('/')
     }
 
     /**

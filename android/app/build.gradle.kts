@@ -44,8 +44,8 @@ android {
         // 1.0.8：文件名规则修复、历史记录复制、公众号图文实况图、X/小红书真实画质；
         //        内置引擎 yt-dlp 升级到 2026.11.23 并锁定版本；
         //        release 开启 R8 + 资源裁剪（APK 41.2MB -> 27.8MB）
-        versionCode = 8
-        versionName = "1.0.8"
+        versionCode = 9
+        versionName = "1.0.9"
 
         // 授权服务地址，见文件上方 licenseBaseUrl 的说明
         buildConfigField("String", "LICENSE_BASE_URL", "\"$licenseBaseUrl\"")

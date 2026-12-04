@@ -1176,6 +1176,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 产物落到与下载相同的目录（`settings.outputDir`），用户在一个地方就能找齐。
      * 原件（缓存副本）不动；目录里重名时自动换名字，绝不覆盖已有文件。
      */
+    /**
+     * 找与视频同目录、同文件名的图片（`01.mp4` → `01.jpg`）。
+     *
+     * 从本应用下载的实况图就是「同名的图片 + 视频」两个文件；重新合成时
+     * 优先复用这张原图，避免从视频抽帧导致清晰度下降。
+     * 单文件模式要求 JPEG（XMP 只能写进 JPEG），所以只找 jpg/jpeg。
+     */
+    private fun findSiblingImage(video: File, jpegOnly: Boolean): File? {
+        val stem = video.nameWithoutExtension
+        val parent = video.parentFile ?: return null
+        val exts = if (jpegOnly) listOf("jpg", "jpeg")
+        else listOf("jpg", "jpeg", "png", "webp")
+        return exts.asSequence()
+            .map { File(parent, "$stem.$it") }
+            .firstOrNull { it.isFile && it.length() > 0 }
+    }
+
     fun saveLive() {
         val s = _live.value
         val vid = File(s.videoPath)
@@ -1197,6 +1214,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 注意是画幅比例，不是像素尺寸：手机拍的 2160×3840 和导出/下载的
                     // 720×1280 都是 9:16，配在一起完全正常，只是清晰度不同。
                     // 比例不同才会出问题 —— 相册切到视频那一刻画面会跳变、变形。
+                    //
+                    // 没选图时先找「同目录、同文件名」的图片：从本应用下载的实况图
+                    // 就是 01.jpg + 01.mp4 同名配对，重新合成时直接复用原图，
+                    // 比从视频抽帧清晰得多（抽帧会再经历一次有损视频 + JPEG 编码）。
+                    val sibling = if (s.imagePath.isBlank()) {
+                        findSiblingImage(vid, jpegOnly = s.singleFile)
+                    } else null
                     val cover: File = if (s.imagePath.isNotBlank()) {
                         val img = File(s.imagePath)
                         if (!img.exists()) throw IllegalStateException("选中的图片不在了")
@@ -1218,6 +1242,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         }
                         img
+                    } else if (sibling != null) {
+                        // 同目录同名的原图：直接复用，不再抽帧
+                        sibling
                     } else {
                         // 自动抽帧：取**时长中点**，不是首帧。
                         // 首帧与视频第 0 帧像素级相同，相册播放时完全无缝衔接，
@@ -1297,6 +1324,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { Engine.setRewriteMd5(ctx, enabled) }.getOrNull()
             }
             _settings.value = SettingsUi(loading = false, settings = fresh)
+        }
+    }
+
+    /** 设置「图集按作者分文件夹」。失败时保留原设置，不弹提示。 */
+    fun setGalleryAuthorFolder(enabled: Boolean) {
+        viewModelScope.launch {
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { Engine.setGalleryAuthorFolder(ctx, enabled) }.getOrNull()
+            }
+            if (fresh != null) {
+                _settings.value = SettingsUi(loading = false, settings = fresh)
+            }
+        }
+    }
+
+    /** 下载当前作品的 BGM；与视频下载共用底部进度条。 */
+    fun downloadBgm(video: Video) {
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                runCatching { Engine.startBgmDownload(ctx, video.sourceUrl) }
+                    .getOrElse { "引擎异常：${it.message}" }
+            }
+            if (error != null) {
+                _download.value = _download.value.copy(
+                    type = "error", active = false, message = error
+                )
+            }
         }
     }
 

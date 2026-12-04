@@ -89,6 +89,12 @@ object DouyinParser {
             ?.optString(0)
             .orEmpty()
         val durationMs = video.optLong("duration", 0L)
+        // BGM：详情接口的字段是 snake_case（play_url.url_list）
+        val music = detail.optJSONObject("music")
+        val musicUrl = music?.optJSONObject("play_url")
+            ?.optJSONArray("url_list")
+            ?.optString(0)
+            .orEmpty()
 
         return DouyinDetail.Video(
             JSONObject().apply {
@@ -108,6 +114,10 @@ object DouyinParser {
                 put("thumbnail", cover)
                 put("source_url", sourceUrl)
                 put("content_type", "video")
+                put("bgm_url", musicUrl)
+                put("bgm_title", bgmTitle(music))
+                put("bgm_author", bgmAuthor(music))
+                put("bgm_ext", ".mp3")
                 // 档位与默认档的挑选交给引擎（见类注释），这里把 video 原样带过去。
                 // 网页版这个对象实测自带 bit_rate（本次样本 11 档），够用。
                 put("video_raw", video.toString())
@@ -170,6 +180,9 @@ object DouyinParser {
         // 把整个对象按 JSON 解析一遍：标题里的 `\n`、`\u0026` 这类转义交给它处理，
         // 比按字符抠字符串准确。解析不了就退回「在原文本里抠字段」。
         val scopeJson = scope?.let { runCatching { JSONObject(unescape(it)) }.getOrNull() }
+        // 页面 SSR 的 music 可能是 camelCase（playUrl）也可能是 snake_case
+        val music = scopeJson?.optJSONObject("music")
+        val musicUrl = musicPlayUrl(music)
 
         fun pick(jsonKey: String, rawKey: String): String {
             val fromJson = scopeJson?.optString(jsonKey).orEmpty()
@@ -192,8 +205,55 @@ object DouyinParser {
             // 会被整条判成实况图（用户反馈的现象）；而实况合集 4/4、单张实况 1/1
             // 都是全带，所以「全部」这个阈值能同时满足两边。
             put("content_type", if (liveCount > 0 && liveCount == media.length()) "live" else "images")
+            put("bgm_url", musicUrl)
+            put("bgm_title", bgmTitle(music))
+            put("bgm_author", bgmAuthor(music))
+            put("bgm_ext", ".mp3")
             put("media", media)
         }
+    }
+
+    /**
+     * 作品实际使用的歌曲信息。抖音把「歌曲名 / 演唱者」放在
+     * `matched_pgc_sound`（或 `matched_song`）里，而 `music.title` 往往是
+     * 「@某某创作的原声」—— 界面和 BGM 文件名应优先用前者。
+     */
+    private fun matchedSong(music: JSONObject?): JSONObject? =
+        music?.optJSONObject("matched_pgc_sound")
+            ?: music?.optJSONObject("matched_song")
+
+    private fun bgmTitle(music: JSONObject?): String =
+        matchedSong(music)?.optString("title").orEmpty()
+            .ifBlank { music?.optString("title").orEmpty() }
+
+    private fun bgmAuthor(music: JSONObject?): String =
+        matchedSong(music)?.optString("author").orEmpty()
+            .ifBlank { music?.optString("author").orEmpty() }
+
+    /**
+     * 从 SSR 的 music 对象里取音频直链。
+     *
+     * 实测同一个页面里字段可能是 `playUrl: [{src: ...}]`（camelCase），
+     * 也可能是 `play_url.url_list`（snake_case）；两种都兼容，避免一次改版
+     * 就把 BGM 弄丢。
+     */
+    private fun musicPlayUrl(music: JSONObject?): String {
+        if (music == null) return ""
+        for (key in listOf("playUrl", "play_url", "playAddr")) {
+            val arr = music.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val src = o.optString("src").ifBlank { o.optString("url") }
+                if (src.isNotBlank()) return src
+            }
+        }
+        for (key in listOf("play_url", "playUrl")) {
+            val obj = music.optJSONObject(key) ?: continue
+            val arr = obj.optJSONArray("url_list") ?: continue
+            val url = arr.optString(0)
+            if (url.isNotBlank()) return url
+        }
+        return ""
     }
 
     /**

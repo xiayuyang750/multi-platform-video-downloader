@@ -4,7 +4,7 @@
 
 **一个真正开箱即用的多平台内容解析下载工具 —— Android 原生客户端 + Windows 本地 Web 端**
 
-视频、图文、图集、实况图都能拿，**还能自己合成实况图、改 MD5**（另存副本、原件一字不动）；内置 Python 运行时、ffmpeg 与 JS 引擎，装完就能用，不需要装任何环境
+视频、图文、图集、实况图都能拿，**还能下 BGM、自己合成实况图、改 MD5**（另存副本、原件一字不动）；内置 Python 运行时、ffmpeg 与 JS 引擎，装完就能用，不需要装任何环境
 
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3DDC84?logo=android&logoColor=white)](#)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2-7F52FF?logo=kotlin&logoColor=white)](#)
@@ -213,8 +213,9 @@ ffmpeg 和 QuickJS 都是**本项目用 NDK r30 交叉编译**的（脚本见 `a
 
 仓库里就带了打包好的安装包：
 
-- **[发布页 · v1.0.8](https://github.com/xiayuyang750/multi-platform-video-downloader/releases)** —— 附件 `shuiyin-gongfang-v1.0.8.apk`，arm64-v8a，`versionCode 8`，Android 8.0（API 26）及以上（每个版本的说明与安装包都在发布页）
-- 仓库里也留了一份：[`releases/水印工坊-1.0.8.apk`](releases/水印工坊-1.0.8.apk)
+- **发布页**：<https://github.com/xiayuyang750/multi-platform-video-downloader/releases>（v1.0.8 已发布；v1.0.9 待发布）
+- 仓库内已放好：[`releases/水印工坊-1.0.9.apk`](releases/水印工坊-1.0.9.apk)，arm64-v8a，`versionCode 9`，Android 8.0（API 26）及以上
+- 旧版安装包也留在 [`releases/`](releases/) 目录
 
 ### 从源码构建
 
@@ -266,7 +267,7 @@ yt-dIp/
 │   │   └── jniLibs/arm64-v8a/         自编译的原生二进制
 │   └── tools/                         交叉编译脚本（ffmpeg / QuickJS）
 │
-├── releases/                    打包好的安装包（当前：水印工坊-1.0.8.apk）
+├── releases/                    打包好的安装包（当前：水印工坊-1.0.9.apk）
 │
 └── windows/                     Windows 本地 Web 端
     ├── main.py                        本地 HTTP 服务（仅监听 127.0.0.1）
@@ -307,6 +308,31 @@ Android 的 SAF 给的是 `content://` URI，而 yt-dlp 走普通文件 API 读�
 ---
 
 ## 更新日志
+
+### v1.0.9
+
+**这一版三件大事：① BGM 显示真实歌名，并支持抖音音频页链接；② 实况图下载/合成不二次压缩；③ 图集保存位置、图片自动改 MD5、小红书原图优先**
+
+> 完整发布说明见 [`docs/水印工坊-v1.0.9-发布说明.md`](docs/水印工坊-v1.0.9-发布说明.md)
+> 安装包：`releases/水印工坊-1.0.9.apk`（arm64-v8a，`versionCode 9`）。
+
+**新增 / 改进**
+
+- **BGM 真实歌曲名**：优先 `music_diversion` / `matched_pgc_sound`，抖音作品、音频页、混合图集都能显示并下载真实歌曲；快手作品 BGM 继续支持。只有原声时才退回「作品标题 - 作者 - 原声」。
+- **实况图不二次压缩**：下载路径图片与视频原字节落盘；合成走 `pair` / `embed` 字节复制，视频不重新编码；只选视频且没有同名原图时才用中点抽帧。
+- **图集保存位置开关**：开 = `下载/作者名/标题_01.jpg`；关 = `下载/标题_01_作者.jpg`，不建作者子目录。
+- **图片下载时自动改 MD5**：图集、实况、GIF、文章视频逐张处理；单张失败不影响整批。
+- **小红书原图优先**：优先 `fileId` 原图直链（普通图文 1290 长边，实况合集 3024×4032），失败自动回退 H5 展示图。
+- **X 动图转真 GIF**：识别 `type=gif`，下载后转成真 GIF，相册不再白屏。
+- **界面收敛**：解析页、实况页、MD5 页的科普小字移入「设置 → 使用说明」；实况页首屏可见「合成并保存」。
+
+**已知限制**
+
+- 快手音频页链接需要登录签名，当前提示改贴作品链接；
+- 小红书 / 微博 / B 站 / YouTube 本版没有 BGM；
+- 只选视频且没有同名原图时，实况封面仍是中点抽帧；
+- 小红书原图可能很大（实况合集单张约 12 MB）；
+- Windows 网页端本版未同步 BGM、图片 MD5、GIF 转换与图集开关。
 
 ### v1.0.8
 

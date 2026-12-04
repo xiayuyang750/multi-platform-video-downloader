@@ -94,7 +94,6 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             fontWeight = FontWeight.SemiBold,
             color = tone.text,
         )
-        Hint("选一段视频，再可选配一张同画幅的图片，合成实况图。原件全程不动，成品另存到下载目录。")
 
         Card {
             FieldLabel("图片（可选）")
@@ -109,7 +108,6 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             ) {
                 gated { pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
             }
-            Hint("不选也可以：会自动从视频中间抽一帧当封面（和手机实况一样取在中段，播放时才有「从静图动起来」的过渡）。")
         }
 
         Card {
@@ -125,7 +123,6 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             ) {
                 gated { pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
             }
-            Hint("实况图的「动」就是这段视频。选了图片时，画幅比例要和视频一致（分辨率不同没关系）。")
         }
 
         Card {
@@ -151,10 +148,6 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                     cursorColor = tone.accent,
                 ),
             )
-            Hint(
-                "留空时自动用「素材名_实况」（相册只给编号、拿不到素材名时用「实况」）；" +
-                    "保存时再拼上时间，例如 xxx_实况_20261024_101530.jpg。"
-            )
         }
 
         Card {
@@ -165,17 +158,6 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         fontSize = Font.body,
                         fontWeight = FontWeight.Medium,
                         color = tone.text,
-                    )
-                    Hint(
-                        if (state.singleFile) {
-                            "会生成一个 .jpg 文件（视频嵌在图片末尾 + XMP 声明）。" +
-                                "小米 HyperOS 官方支持这种；OPPO（含一加、realme）、" +
-                                "华为 / 荣耀、原生 Android 按规范实现，尚未实测。" +
-                                "vivo 相册不读 XMP，建议关掉这个开关。"
-                        } else {
-                            "默认生成同名的一图一视频（x.jpg + x.mp4）并登记到相册。" +
-                                "vivo 实测可用；红米与小米同系统，按同一套实现。"
-                        }
                     )
                 }
                 Switch(

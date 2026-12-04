@@ -196,6 +196,7 @@ fun HistoryScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         onReanalyze = { vm.reanalyze(video) },
                         onDownload = { vm.startDownload(video) },
                         onDownloadPage = { index -> vm.startDownload(video, index) },
+                        onDownloadBgm = { vm.downloadBgm(video) },
                         onOpenSource = { uriHandler.openUriSafe(video.sourceUrl) },
                         onDelete = { vm.deleteHistory(video) },
                     )
@@ -276,11 +277,14 @@ private fun HistoryItem(
     onReanalyze: () -> Unit,
     onDownload: () -> Unit,
     onDownloadPage: (Int) -> Unit,
+    onDownloadBgm: () -> Unit,
     onOpenSource: () -> Unit,
     onDelete: () -> Unit,
 ) {
     // 图集当前看到第几张（0 起）
     var page by remember(video.id) { mutableStateOf(0) }
+    // 音频页解析结果：没有画面，主操作直接是下载 BGM
+    val isAudio = video.contentType == "audio"
     Column(
         Modifier
             .fillMaxWidth()
@@ -343,6 +347,8 @@ private fun HistoryItem(
                 // 图文 / 图集 / 实况图和解析页一样：逐张翻页浏览，不是播放器。
                 if (video.isGallery) {
                     GalleryBox(video, onPageChange = { page = it })
+                } else if (isAudio) {
+                    AudioBox(video)
                 } else {
                     PlayerBox(video)
                     if (video.playSource == null &&
@@ -367,8 +373,9 @@ private fun HistoryItem(
                 Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
                     if (!noDownload) {
                         PrimaryButton(
-                            text = if (video.isGallery) "下载全部" else "下载",
-                            onClick = onDownload,
+                            text = if (isAudio) "下载 BGM"
+                            else if (video.isGallery) "下载全部" else "下载",
+                            onClick = if (isAudio) onDownloadBgm else onDownload,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -381,7 +388,7 @@ private fun HistoryItem(
                         )
                     } else {
                         GhostButton(
-                            text = "打开原视频",
+                            text = if (isAudio) "打开原音频" else "打开原视频",
                             onClick = onOpenSource,
                             modifier = Modifier.weight(1f),
                         )
@@ -392,6 +399,16 @@ private fun HistoryItem(
                     GhostButton(
                         text = "打开原视频",
                         onClick = onOpenSource,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                // BGM：平台给了原声直链才显示，历史记录里也能再次下载
+                // 音频页结果的主按钮已经是「下载 BGM」，这里不再重复
+                if (video.bgmUrl.isNotBlank() && !isAudio) {
+                    Spacer(Modifier.height(Dim.gap))
+                    GhostButton(
+                        text = "下载 BGM",
+                        onClick = onDownloadBgm,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

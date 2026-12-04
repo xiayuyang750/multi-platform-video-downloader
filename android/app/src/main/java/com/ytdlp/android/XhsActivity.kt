@@ -440,7 +440,8 @@ class XhsActivity : Activity() {
                 function pickImage(i){
                   return { urlDefault:i.urlDefault, urlPre:i.urlPre, url:i.url,
                            width:i.width, height:i.height, infoList:i.infoList,
-                           video:i.video, stream:i.stream, livePhoto:i.livePhoto };
+                           fileId:i.fileId, video:i.video, stream:i.stream,
+                           livePhoto:i.livePhoto };
                 }
                 return JSON.stringify({ loggedIn: loggedIn, note: {
                   noteId:n.noteId, type:n.type, title:n.title, desc:n.desc,

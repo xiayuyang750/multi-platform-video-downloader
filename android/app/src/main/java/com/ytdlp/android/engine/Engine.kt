@@ -170,6 +170,14 @@ object Engine {
         return if (obj.optBoolean("ok")) null else obj.optString("error")
     }
 
+    /** 单独下载一条作品的 BGM；与视频下载共用同一套下载状态。 */
+    fun startBgmDownload(context: Context, url: String): String? {
+        val obj = JSONObject(
+            module(context).callAttr("start_bgm_download", url).toString()
+        )
+        return if (obj.optBoolean("ok")) null else obj.optString("error")
+    }
+
     fun downloadState(context: Context): Download = Download.fromJson(
         JSONObject(module(context).callAttr("get_download_state").toString())
     )
@@ -221,6 +229,11 @@ object Engine {
     /** 设置「下载完成时自动改写 MD5」，返回最新设置。 */
     fun setRewriteMd5(context: Context, enabled: Boolean): Settings = Settings.fromJson(
         JSONObject(module(context).callAttr("set_rewrite_md5", enabled).toString())
+    )
+
+    /** 设置「图集按作者分文件夹」，返回最新设置。 */
+    fun setGalleryAuthorFolder(context: Context, enabled: Boolean): Settings = Settings.fromJson(
+        JSONObject(module(context).callAttr("set_gallery_author_folder", enabled).toString())
     )
 
     /** 已下载、且文件还在本地的产物列表（MD5 页的数据源）。 */
@@ -314,9 +327,15 @@ data class Video(
     val sourceMd5: String = "",
     /** 成品文件实际算出来的 MD5；只在下载完成后回填，重新解析不会冲掉它 */
     val fileMd5: String = "",
+    /** 背景音乐直链（抖音 / 快手等平台提供；为空表示没有可下载的 BGM） */
+    val bgmUrl: String = "",
+    val bgmTitle: String = "",
+    val bgmAuthor: String = "",
+    val bgmExt: String = "",
 ) {
-    /** 图文 / 图集 / 实况图：播放器用不上，界面上走图片浏览 */
-    val isGallery: Boolean get() = contentType == "images" || contentType == "live"
+    /** 图文 / 图集 / 实况图 / 动图：播放器用不上，界面上走图片浏览 */
+    val isGallery: Boolean
+        get() = contentType == "images" || contentType == "live" || contentType == "gif"
     /**
      * 解析后的媒体列表。
      *
@@ -336,6 +355,8 @@ data class Video(
                     width = o.optInt("width"),
                     height = o.optInt("height"),
                     live = o.optString("live"),
+                    // X 的视频 / 动图带一张静态封面，预览时先垫在底下
+                    thumb = o.optString("thumb"),
                     // X 的媒体列表里可能混着视频，得靠它区分「翻页看图」还是「播放这段」
                     kind = o.optString("kind").ifBlank { "image" },
                 )
@@ -423,6 +444,10 @@ data class Video(
             // 档位在解析结果里就是 JSON **数组**，转成文本交给界面。
             // 历史记录（fromRow）没有这一项 —— 档位是解析期的信息，不落库。
             tiersJson = o.optJSONArray("tiers")?.toString() ?: "",
+            bgmUrl = o.optString("bgm_url"),
+            bgmTitle = o.optString("bgm_title"),
+            bgmAuthor = o.optString("bgm_author"),
+            bgmExt = o.optString("bgm_ext"),
         )
 
         fun fromRow(o: JSONObject) = Video(
@@ -442,6 +467,10 @@ data class Video(
             localPath = o.optString("local_path"),
             contentType = o.optString("content_type").ifBlank { "video" },
             mediaJson = o.optString("media_json"),
+            bgmUrl = o.optString("bgm_url"),
+            bgmTitle = o.optString("bgm_title"),
+            bgmAuthor = o.optString("bgm_author"),
+            bgmExt = o.optString("bgm_ext"),
         )
     }
 }
@@ -453,8 +482,10 @@ data class Media(
     val height: Int = 0,
     /** 实况图的「动」那一段视频地址；普通图集为空串 */
     val live: String = "",
+    /** 视频 / 动图的静态封面（X 提供；图片为空） */
+    val thumb: String = "",
     /**
-     * "image" 或 "video"。
+     * "image" / "video" / "gif"。
      *
      * 抖音的图文/图集/实况图都是图片（视频在 live 里），但 X 的一条推文可能
      * 既有多张图又有多个视频 —— 那些视频项要靠这个字段才能被正确播放，
@@ -575,6 +606,8 @@ data class Settings(
     val cookiesPresent: Boolean,
     /** 下载完成时是否自动改写 MD5。默认关（见引擎 set_rewrite_md5 的说明） */
     val rewriteMd5OnDownload: Boolean = false,
+    /** 图集 / 图文是否按作者名建子目录（默认开，保持原有行为） */
+    val galleryAuthorFolder: Boolean = true,
 ) {
     companion object {
         fun fromJson(o: JSONObject) = Settings(
@@ -584,6 +617,7 @@ data class Settings(
             cookiesFile = o.optString("cookies_file"),
             cookiesPresent = o.optBoolean("cookies_present"),
             rewriteMd5OnDownload = o.optBoolean("rewrite_md5_on_download"),
+            galleryAuthorFolder = o.optBoolean("gallery_author_folder", true),
         )
     }
 }

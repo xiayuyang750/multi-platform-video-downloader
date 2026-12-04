@@ -248,14 +248,6 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                     )
                 }
             }
-
-            Hint(
-                "支持直接粘贴整段分享文案，会自动提取其中的链接。\n" +
-                    // 加「等」是必要的：除这几家之外还有不少站点能认，
-                    // 写死成「只支持这几个」不属实。
-                    "支持 YouTube / B站 / 抖音 / 快手 / TikTok / X / Instagram / 小红书 / 微博 / 公众号 等平台。" +
-                    "境外站点需要开着 VPN。"
-            )
         }
 
         // ---- 结果区 ----
@@ -369,6 +361,7 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         },
                         onCopy = { vm.copyText(state.video.sourceUrl) },
                         onOpenSource = { uriHandler.openUriSafe(state.video.sourceUrl) },
+                        onDownloadBgm = { vm.downloadBgm(state.video) },
                     )
                 }
             }
@@ -386,6 +379,7 @@ private fun ResultCard(
     onDownloadPage: (Int, String) -> Unit,
     onCopy: () -> Unit,
     onOpenSource: () -> Unit,
+    onDownloadBgm: () -> Unit,
 ) {
     // 图集当前看到第几张（0 起）。「下载这张」要下的是它。
     var page by remember(video.id) { mutableStateOf(0) }
@@ -400,6 +394,8 @@ private fun ResultCard(
     val tierSpec = video.tierList.getOrNull(tierIndex)?.specJson.orEmpty()
     // 视频号只有预览卡片、纯文字文章没有媒体：这两种都不给下载按钮
     val canDownload = video.contentType != "preview" && video.contentType != "text"
+    // 音频页解析出来的结果：没有视频画面，主操作直接是下载 BGM
+    val isAudio = video.contentType == "audio"
     Card {
         // 平台 + 作者一行
         Row(
@@ -458,6 +454,9 @@ private fun ResultCard(
         if (video.isGallery) {
             // 图文 / 图集 / 实况图：逐张浏览，播放器在这里没有意义
             GalleryBox(video, onPageChange = { page = it })
+        } else if (isAudio) {
+            // 音频页：只展示歌曲封面与信息，不交给视频播放器（否则是一块黑屏）
+            AudioBox(video)
         } else {
             // 封面 + 播放器。刚下载完这一条时直接播产物文件 —— 对 B站/YouTube
             // 这类纯 DASH 站点，在线直链根本不存在，本地文件是唯一能看的方式。
@@ -471,17 +470,21 @@ private fun ResultCard(
             PlayerBox(video, source = justDownloaded ?: video.playSource)
         }
 
-        // MD5 一行 + 「下载时自动改 MD5」开关，都放在下载按钮**上方** ——
-        // 它们描述的是「这次下载会怎么处理文件」，属于下载前的设定。
-        // 图文 / 图集不显示：那类产物是一个目录，没有「单个文件的 MD5」这回事。
-        if (canDownload && !video.isGallery) {
+        // 「下载时自动改 MD5」开关放在下载按钮**上方** —— 它描述的是
+        // 「这次下载会怎么处理文件」，属于下载前的设定。
+        // 视频与图集 / 实况图都显示：图集会对落盘的每一张图（以及配对的
+        // 实况视频）逐张改写。MD5 那一行只对视频有意义（单个文件的指纹），
+        // 图集产物是目录，不显示。音频页不显示：主操作是下载 BGM。
+        if (canDownload && !isAudio) {
             Spacer(Modifier.height(Dim.gapLg))
-            Text(
-                md5Line(video, tierIndex),
-                fontSize = Font.meta,
-                color = tone.textMuted,
-            )
-            Spacer(Modifier.height(Dim.gapSm))
+            if (!video.isGallery) {
+                Text(
+                    md5Line(video, tierIndex),
+                    fontSize = Font.meta,
+                    color = tone.textMuted,
+                )
+                Spacer(Modifier.height(Dim.gapSm))
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
@@ -490,7 +493,11 @@ private fun ResultCard(
                     Text("下载时自动改 MD5", fontSize = Font.meta, color = tone.text)
                     Text(
                         if (rewriteMd5) {
-                            "下载完用 ffmpeg 无损重封装，换一个 MD5"
+                            if (video.isGallery) {
+                                "下载完逐张改写：图片写元数据，视频无损重封装"
+                            } else {
+                                "下载完用 ffmpeg 无损重封装，换一个 MD5"
+                            }
                         } else {
                             "关闭：文件按原样保存"
                         },
@@ -521,6 +528,14 @@ private fun ResultCard(
                 fontSize = Font.meta,
                 lineHeight = 20.sp,
                 color = tone.textMuted,
+            )
+        } else if (isAudio) {
+            // 音频页只有一首 BGM 可下，不给档位、也不给「下载全部」
+            PrimaryButton(
+                text = if (download.active) "下载中…" else "下载 BGM",
+                onClick = onDownloadBgm,
+                enabled = !download.active,
+                modifier = Modifier.fillMaxWidth(),
             )
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
@@ -565,9 +580,29 @@ private fun ResultCard(
 
         Spacer(Modifier.height(Dim.gap))
 
+        // BGM：只有平台确实给了原声直链才显示。它是独立于视频档位的下载，
+        // 放在「复制链接」之后，不和主下载按钮抢位置。
+        if (video.bgmUrl.isNotBlank() && !isAudio) {
+            val bgm = buildList {
+                video.bgmTitle.takeIf { it.isNotBlank() }?.let { add(it) }
+                video.bgmAuthor.takeIf { it.isNotBlank() }?.let { add(it) }
+            }.joinToString(" · ")
+            if (bgm.isNotBlank()) {
+                Text("BGM：$bgm", fontSize = Font.meta, color = tone.textMuted)
+                Spacer(Modifier.height(Dim.gapSm))
+            }
+            GhostButton(
+                text = "下载 BGM",
+                onClick = onDownloadBgm,
+                enabled = !download.active,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(Dim.gap))
+        }
+
         // 打开原视频也单独占一行，理由同上
         GhostButton(
-            text = "打开原视频",
+            text = if (isAudio) "打开原音频" else "打开原视频",
             onClick = onOpenSource,
             modifier = Modifier.fillMaxWidth(),
         )

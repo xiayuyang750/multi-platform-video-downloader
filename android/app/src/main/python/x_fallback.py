@@ -133,6 +133,7 @@ def _extract(data: dict) -> dict:
             media.append({
                 "kind": "image",
                 "url": url,
+                "thumb": url,
                 "width": int(p.get("width") or 0),
                 "height": int(p.get("height") or 0),
             })
@@ -143,7 +144,16 @@ def _extract(data: dict) -> dict:
         w, h = int(v.get("width") or 0), int(v.get("height") or 0)
         if not (w and h):
             w, h = _wh_from_url(url)
-        media.append({"kind": "video", "url": url, "width": w, "height": h})
+        # X 的「动图」在接口里是 type=gif，但 URL 实际是无声 MP4。
+        # 必须保留 gif 这个类型：下游要把它转成真正的 GIF，而不是当视频存。
+        kind = "gif" if str(v.get("type") or "").lower() == "gif" else "video"
+        media.append({
+            "kind": kind,
+            "url": url,
+            "thumb": (v.get("thumbnail_url") or "").strip(),
+            "width": w,
+            "height": h,
+        })
 
     if not media:
         # 这通常是真的没有媒体（纯文字 / 投票 / 文章），不是网络问题，要分开说
@@ -181,17 +191,35 @@ def _extract(data: dict) -> dict:
             "height": media[0]["height"],
         }
 
+    # 单条动图：按「图集形态」交给界面（不显示播放器），下载时转成 GIF。
+    # 这样既不会把它标成视频，也不会在相册里留下一个无法预览的 mp4。
+    if len(media) == 1 and media[0]["kind"] == "gif":
+        v = raw_videos[0]
+        return {
+            **base,
+            "duration": None,
+            "thumbnail": v.get("thumbnail_url") or "",
+            "play_url": "",
+            "download_url": "",
+            "content_type": "gif",
+            "media": media,
+            "width": media[0]["width"],
+            "height": media[0]["height"],
+        }
+
     # 其余情况（纯图片 / 图集 / 多视频 / 图文混排）统一按「媒体列表」处理
     cover = (raw_videos[0].get("thumbnail_url") if raw_videos else "") or ""
     if not cover and raw_photos:
         cover = raw_photos[0].get("url") or ""
+    # 全部是动图时标成 gif，界面显示「动图」；混排仍按图集处理
+    ctype = "gif" if media and all(m["kind"] == "gif" for m in media) else "images"
     return {
         **base,
         "duration": None,
         "thumbnail": cover,
         "play_url": "",
         "download_url": "",
-        "content_type": "images",
+        "content_type": ctype,
         "media": media,
     }
 

@@ -13,12 +13,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -139,6 +141,35 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                     "现在用的是应用私有目录：系统「下载」目录（${s.preferredDir}）" +
                         "要存储权限才写得进去。\n" +
                         "私有目录里的文件用文件管理器看不到，只能通过应用内分享导出。"
+                )
+            }
+        }
+
+        // ---- 图集保存位置 ----
+        // 和实况页的「生成单文件动态照片」一样是二选一开关：开着时按作者名
+        // 建子目录（历史行为），关掉后所有图片平铺在下载根目录。
+        Card {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "图集按作者分文件夹",
+                        fontSize = Font.body,
+                        fontWeight = FontWeight.Medium,
+                        color = tone.text,
+                    )
+                    Text(
+                        if (s.galleryAuthorFolder) {
+                            "下载 / 作者名 / 标题_01.jpg"
+                        } else {
+                            "下载 / 标题_01_作者.jpg（不建作者子目录）"
+                        },
+                        fontSize = Font.hint,
+                        color = tone.textMuted,
+                    )
+                }
+                Switch(
+                    checked = s.galleryAuthorFolder,
+                    onCheckedChange = { vm.setGalleryAuthorFolder(it) },
                 )
             }
         }
@@ -336,6 +367,64 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             )
         }
 
+        // ---- 使用说明 ----
+        // 原先散落在解析页 / 实况页的那些小字说明统一收在这里：
+        // 解析页因此能把预览区整体上移，实况页也能在不滚动的情况下点到
+        // 「合成并保存」。这里保留完整含义，并补充了自动配对、单文件模式等细节。
+        Card {
+            FieldLabel("使用说明")
+            Spacer12()
+            Hint(
+                markedBold(
+                    "**解析与下载**\n" +
+                        "直接在输入框粘贴整段分享文案即可，应用会自动提取其中的链接。" +
+                        "支持 YouTube / B站 / 抖音 / 快手 / TikTok / X / Instagram / " +
+                        "小红书 / 微博 / 公众号 等平台（实际能识别多少由内置解析引擎决定）。\n" +
+                        "境外站点（YouTube、X、Instagram、TikTok）通常需要开启 VPN；" +
+                        "抖音、快手、小红书、微博、公众号走境内链路，不需要 VPN。" +
+                        "抖音 / 小红书的部分内容会用内置浏览器读取，等待几秒属于正常。"
+                )
+            )
+            Spacer12()
+            Hint(
+                markedBold(
+                    "**图集保存位置**\n" +
+                        "开启「图集按作者分文件夹」时，图片保存到「下载 / 作者名 / 标题_01.jpg」；" +
+                        "关闭后直接保存到「下载 / 标题_01_作者.jpg」，不再创建作者子目录，" +
+                        "作者昵称会追加在「标题_序号」之后，不同作者的同名作品也不会互相覆盖。\n" +
+                        "实况图始终是「图片 + 同名视频」两个文件，请不要手动改名 —— " +
+                        "相册靠同名配对识别动效。"
+                )
+            )
+            Spacer12()
+            Hint(
+                markedBold(
+                    "**BGM（背景音乐）**\n" +
+                        "解析结果里出现「下载 BGM」时，表示平台提供了原声直链。" +
+                        "BGM 单独下载，不影响视频 / 图集。\n" +
+                        "如果平台给出了实际歌曲信息，界面与文件名会显示「歌曲名 · 演唱者」；" +
+                        "只有原声时显示「@某某创作的原声」或「作品标题 - 作者 - 原声」。\n" +
+                        "不是每条作品都有 BGM：平台未下发音频地址、或作者关闭下载时不会显示该按钮。"
+                )
+            )
+            Spacer12()
+            Hint(
+                markedBold(
+                    "**实况图合成**\n" +
+                        "视频必选，图片可选。不选图片时会自动从视频的时长中点抽一帧当封面；" +
+                        "如果视频同目录已有同名图片（本应用下载的实况图就是 01.jpg + 01.mp4），" +
+                        "会优先复用这张原图，比从视频抽帧清晰得多。\n" +
+                        "选了图片时只校验画幅比例（宽高比），分辨率不同没关系；比例不同会导致" +
+                        "相册播放时画面跳变。文件名留空时自动用「素材名_实况」，保存时再拼时间，" +
+                        "例如 xxx_实况_20261024_101530.jpg。原件全程不动，成品另存到下载目录。\n" +
+                        "「生成单文件动态照片」关闭（默认）：生成同名的一图一视频，vivo / 红米" +
+                        "实测可用；打开：生成一个 .jpg，视频嵌在文件末尾并用 XMP 声明，小米 HyperOS " +
+                        "官方支持，OPPO（含一加 / realme）、华为 / 荣耀、原生 Android 按规范实现但" +
+                        "尚未真机实测；vivo 相册不读 XMP，建议保持关闭。"
+                )
+            )
+        }
+
         // ---- 关于 ----
         Card {
             FieldLabel("关于")
@@ -392,6 +481,8 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                     "**MD5**\n" +
                         "MD5 是整份文件的指纹（一串 32 位十六进制）。平台常用它判断「这份文件" +
                         "是不是已经有人传过」，所以换掉指纹，同一份内容就会被当成一份新文件。\n" +
+                        "改写用的是 ffmpeg 无损重封装（不重编码，画质不变），只会在元数据里" +
+                        "写一个随机串。代价是文件要被完整重写一遍，大文件会等几秒到十几秒。\n" +
                         "改的是**容器里的元数据，不动画面**：视频往 mp4 的 comment 里写一个随机" +
                         "串，图片写进 PNG 的 tEXt 块或 JPEG 的 COM 段 —— **音视频一个字节都没有" +
                         "重编码**，画质零损失，产物也仍然是完全规范的文件，播放器和相册照常识别。\n" +

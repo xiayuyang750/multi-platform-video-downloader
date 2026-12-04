@@ -258,6 +258,11 @@ DOUYIN_APP_UA = (
 
 DOUYIN_FEED_API = "https://aweme.snssdk.com/aweme/v1/feed/?aweme_id={id}&aid={aid}"
 
+# 音乐/音频详情。用户在音频页点右上角「分享 → 复制链接」得到的是
+# https://www.douyin.com/music/<music_id>（或 v.douyin.com 短链跳到这里），
+# 这个接口和 feed 一样不需要签名/登录，只要带 App UA 与公共参数。
+DOUYIN_MUSIC_API = "https://aweme.snssdk.com/aweme/v1/music/detail/?music_id={id}&aid={aid}"
+
 # 同一个 feed 接口在不同 `aid`（App 渠道号）下服务不同的作品池，谁都不全：
 #   7696897222785752937 —— aid=1128 整条忽略（只回推荐流），aid=6383 第一条就是它；
 #   7692727357479989234 —— 反过来只有 1128 命中，6383 漏。
@@ -282,36 +287,227 @@ _BROWSER_UA = (
 )
 
 
+def _image_url_score(url: str) -> tuple:
+    """给抖音图片地址打分：先比像素面积，再比质量参数，最后看容器格式。
+
+    抖音的图片 CDN 用一个模板串控制尺寸与质量，形如
+    `~tplv-dy-kuchen-v1:1440:1925:q80.webp`。同一张图会同时给 WebP / JPEG
+    两种容器，字节数能差 30% 以上（实测 1440×1925：WebP 230,494 字节、
+    JPEG 361,886 字节），但像素尺寸与 q 值相同。所以：
+      - 面积优先：同一张图的不同分辨率变体，取最大的；
+      - q 值其次：同尺寸时取压缩质量更高的；
+      - 容器最后：同参数下 JPEG 兼容性最好，优先 JPEG。
+    没有模板参数（裸 URL）时退回原来的「有 jpeg 用 jpeg」。
+    """
+    m = re.search(r"~tplv-[^:]+:(\d+):(\d+):q(\d+)", url or "")
+    w, h, q = (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else (0, 0, 0)
+    low = (url or "").lower()
+    ext = 3 if (".jpeg" in low or ".jpg" in low) else (2 if ".webp" in low else 1)
+    return (w * h, q, ext)
+
+
 def _douyin_image_url(img: dict) -> str:
-    """图文/图集里挑一张图：优先 `url_list`（无水印），再优先 jpeg。
+    """图文/图集里挑一张图：在无水印的 `url_list` 里取画质最高的那个变体。
 
     `download_url_list` 的模板带 `-water-`，会把作者抖音号印在图上（Kotlin 侧
     的 WebView 解析也遵循同一条规则），所以不用它。
     """
-    urls = img.get("url_list") or []
-    fallback = ""
-    for u in urls:
-        if not u:
-            continue
-        if not fallback:
-            fallback = u
-        low = u.lower()
-        if ".jpeg" in low or ".jpg" in low:
-            return u
-    return fallback
+    urls = [u for u in (img.get("url_list") or []) if u]
+    if not urls:
+        return ""
+    return max(urls, key=_image_url_score)
 
 
 def _douyin_live_url(img: dict) -> str:
-    """实况图里「动的那一段」视频地址；普通图片返回空串。"""
+    """实况图里「动的那一段」视频地址；普通图片返回空串。
+
+    这段动效同样可能有多个档位（`bit_rate` 或 `play_addr` 的高度/码率不同）。
+    直接取第一条会把最高清的原片换成低档，合成后的实况看起来就会「糊」。
+    这里按高度 → 宽度 → 码率取最高的一条。
+    """
     video = img.get("video") or {}
-    play = ((video.get("play_addr") or {}).get("url_list") or [])
-    if play:
-        return play[0]
+    candidates: list[tuple] = []
     for br in (video.get("bit_rate") or []):
-        u = (((br or {}).get("play_addr") or {}).get("url_list") or [""])[0]
+        pa = (br or {}).get("play_addr") or {}
+        for u in (pa.get("url_list") or []):
+            if u:
+                candidates.append((
+                    int(pa.get("height") or 0),
+                    int(pa.get("width") or 0),
+                    int((br or {}).get("bit_rate") or 0),
+                    u,
+                ))
+    pa = video.get("play_addr") or {}
+    for u in (pa.get("url_list") or []):
         if u:
-            return u
-    return ""
+            candidates.append((
+                int(pa.get("height") or 0),
+                int(pa.get("width") or 0),
+                0,
+                u,
+            ))
+    if not candidates:
+        return ""
+    return max(candidates, key=lambda x: (x[0], x[1], x[2]))[3]
+
+
+def _douyin_music_detail(music_id: str) -> dict:
+    """取抖音音频详情，返回 `music_info`。
+
+    `music_diversion`（拍同款页显示的「真实歌曲名 + 演唱者」）只在 aid=1128
+    的返回里出现，aid=6383 没有。所以按 aids 顺序请求，第一个成功的就返回：
+    正常情况只发一次请求；1128 失败时才退到 6383。
+    """
+    for aid in DOUYIN_FEED_AIDS:
+        try:
+            req = urllib.request.Request(
+                DOUYIN_MUSIC_API.format(id=music_id, aid=aid)
+                + "&" + DOUYIN_COMMON_PARAMS,
+                headers={"User-Agent": DOUYIN_APP_UA},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[douyin] music/detail aid={aid} 失败：{exc}")
+            continue
+        info = body.get("music_info") or {}
+        if info:
+            return info
+    return {}
+
+
+def _douyin_song_meta(info: dict) -> tuple[str, str]:
+    """从音乐对象里取「真实歌曲名 + 演唱者」。
+
+    优先级：
+      music_diversion（拍同款页显示的歌曲，只有 music/detail 会下发）
+      matched_pgc_sound / matched_song（feed 里偶尔带）
+    都没有就返回空串，调用方退回 `music.title`（「@某某创作的原声」）。
+    """
+    if not isinstance(info, dict):
+        return "", ""
+    diversion = info.get("music_diversion") or {}
+    if isinstance(diversion, dict):
+        title = str(diversion.get("title") or "").strip()
+        if title:
+            return title, str(diversion.get("author") or "").strip()
+    matched = info.get("matched_pgc_sound") or info.get("matched_song") or {}
+    if isinstance(matched, dict):
+        title = str(matched.get("title") or "").strip()
+        if title:
+            return title, str(matched.get("author") or "").strip()
+    return "", ""
+
+
+def _douyin_bgm(aweme: dict, enrich: bool = False) -> dict:
+    """从抖音作品对象里取 BGM（原声）直链与署名。
+
+    字段来自公开 feed 接口的 `music`：
+      play_url.url_list[0]  音频直链（CDN 的 mime_type=audio_mpeg，无扩展名）
+      title / author        形如「@某某创作的原声」/「某某」
+    平台标记 prevent_download 时不再提供下载入口，避免给出一个必定 403 的按钮。
+
+    [enrich]：feed 的 `music` 常把真实歌曲放在 music_diversion 之外（或干脆
+    没有），只拿得到「@某某创作的原声」。为真时再用 music_id 查一次
+    music/detail —— 那里才有拍同款页显示的歌曲名（实测「这你冰我 / 疯狂的云」
+    只在 aid=1128 的 music_diversion 里）。
+    """
+    music = aweme.get("music") or {}
+    if music.get("prevent_download"):
+        return {}
+    urls = ((music.get("play_url") or {}).get("url_list") or [])
+    url = next((u for u in urls if u), "")
+    if not url:
+        return {}
+    song_title, song_author = _douyin_song_meta(music)
+    if enrich and not song_title:
+        mid = str(music.get("id_str") or music.get("id") or "").strip()
+        if mid.isdigit():
+            song_title, song_author = _douyin_song_meta(_douyin_music_detail(mid))
+    return {
+        "bgm_url": url,
+        "bgm_title": song_title or music.get("title") or "",
+        "bgm_author": song_author or music.get("author") or "",
+        "bgm_ext": ".mp3",
+    }
+
+
+def _is_original_sound(title: str) -> bool:
+    """判断 BGM 标题是不是「@某某创作的原声」这类占位名。"""
+    text = (title or "").strip()
+    return bool(text) and text.endswith("原声")
+
+
+def _douyin_feed_target(vid: str) -> dict:
+    """按作品号取 feed 里的目标作品（两个 aid 并发，谁先命中用谁）。
+
+    只用于补齐 BGM 这类附加信息：拿不到就返回空，不影响已解析出的主结果。
+    """
+    found: dict = {}
+
+    def _try(aid: str) -> None:
+        if found.get("target"):
+            return
+        try:
+            req = urllib.request.Request(
+                DOUYIN_FEED_API.format(id=vid, aid=aid) + "&" + DOUYIN_COMMON_PARAMS,
+                headers={"User-Agent": DOUYIN_APP_UA},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            return
+        hit = next(
+            (x for x in (body.get("aweme_list") or [])
+             if str(x.get("aweme_id") or "") == vid),
+            None,
+        )
+        if hit is not None:
+            found["target"] = hit
+
+    workers = [threading.Thread(target=_try, args=(a,), daemon=True)
+               for a in DOUYIN_FEED_AIDS]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        if found.get("target"):
+            break
+        if not any(worker.is_alive() for worker in workers):
+            break
+        time.sleep(0.05)
+    return found.get("target") or {}
+
+
+def _ks_bgm(photo: dict) -> dict:
+    """从快手作品对象里取 BGM 直链与署名。
+
+    网页 SSR 里有两处可用：
+      soundTrack.audioUrls[0].url  作品实际使用的配乐（优先）
+      ext_params.atlas.music       + musicCdnList[0].cdn  图集作品的配乐相对路径
+    两者都是 m4a。没有配乐时返回空 dict，界面不渲染下载入口。
+    """
+    st = photo.get("soundTrack") or {}
+    urls = [x.get("url") for x in (st.get("audioUrls") or []) if (x or {}).get("url")]
+    if not urls:
+        atlas = ((photo.get("ext_params") or {}).get("atlas") or {})
+        music = atlas.get("music") or ""
+        cdns = atlas.get("musicCdnList") or []
+        cdn = (cdns[0] or {}).get("cdn") if cdns else ""
+        if music and cdn:
+            urls = [f"https://{cdn}{music}" if music.startswith("/") else f"https://{cdn}/{music}"]
+    if not urls:
+        return {}
+    url = urls[0]
+    title = st.get("name") or ""
+    author = st.get("artist") or ((st.get("user") or {}).get("user_name") or "")
+    ext = ".m4a" if ".m4a" in url.lower() else ".mp3"
+    return {
+        "bgm_url": url,
+        "bgm_title": title,
+        "bgm_author": author,
+        "bgm_ext": ext,
+    }
 
 
 def _resolve_short_once(url: str) -> str:
@@ -379,6 +575,48 @@ def douyin_video_id(url: str) -> str:
         m = re.search(r"/(?:video|note)/(\d{10,25})", final or "")
         if m:
             return m.group(1)
+    return ""
+
+
+def douyin_music_id(url: str) -> str:
+    """从抖音**音频页**链接里取出 music_id。
+
+    用户操作：作品右下角点音频 → 音频页右上角「分享 → 复制链接」。
+    复制出来的通常是：
+      https://www.douyin.com/music/7438969808038791962
+      https://v.douyin.com/xxxx/（短链，跳转后同样是 /music/<id>）
+    也可能带 music_id / musicId 查询参数，这里一并兼容。
+    """
+    text = url or ""
+    for pattern in (
+        r"/music/(\d{10,25})",
+        r"/sound/(\d{10,25})",
+        r"[?&]music_id=(\d{10,25})",
+        r"[?&]musicId=(\d{10,25})",
+    ):
+        m = re.search(pattern, text)
+        if m:
+            return m.group(1)
+
+    if "v.douyin.com" in text or "iesdouyin.com" in text:
+        try:
+            location = _resolve_short_once(text)
+        except Exception:  # noqa: BLE001
+            location = ""
+        for pattern in (r"/music/(\d{10,25})", r"[?&]music_?[iI]d=(\d{10,25})"):
+            m = re.search(pattern, location or "")
+            if m:
+                return m.group(1)
+        try:
+            req = urllib.request.Request(text, headers={"User-Agent": _BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                final = resp.geturl()
+        except Exception:  # noqa: BLE001
+            return ""
+        for pattern in (r"/music/(\d{10,25})", r"[?&]music_?[iI]d=(\d{10,25})"):
+            m = re.search(pattern, final or "")
+            if m:
+                return m.group(1)
     return ""
 
 
@@ -1113,6 +1351,12 @@ class Store:
         # 正文：微信公众号文章 / 贴图的整段文字。只存文本，不含 HTML。
         if "description" not in cols:
             self.conn.execute("ALTER TABLE history ADD COLUMN description TEXT")
+        # BGM（背景音乐）：抖音 / 快手等平台的作品会带一条原声直链。
+        # 存下来后，历史记录里也能再次下载，不必重新解析。
+        #   bgm_url / bgm_title / bgm_author / bgm_ext
+        for name in ("bgm_url", "bgm_title", "bgm_author", "bgm_ext"):
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE history ADD COLUMN {name} TEXT")
 
     def upsert(self, rec: dict) -> None:
         # 标题在这里统一收口：各平台拿到的是原文（抖音带一串话题、微博是整段
@@ -1125,6 +1369,7 @@ class Store:
             "resolved_url": "", "download_url": "", "play_kind": "none",
             "content_type": "video", "media_json": "", "source_md5": "",
             "description": "",
+            "bgm_url": "", "bgm_title": "", "bgm_author": "", "bgm_ext": "",
             **rec,
         }
         with self._write_lock:
@@ -1133,11 +1378,13 @@ class Store:
                 INSERT INTO history (id, platform, title, uploader, uploader_id, duration,
                                      thumbnail, source_url, resolved_url, download_url,
                                      resolved_at, play_kind, content_type, media_json,
-                                     source_md5, description)
+                                     source_md5, description,
+                                     bgm_url, bgm_title, bgm_author, bgm_ext)
                 VALUES (:id, :platform, :title, :uploader, :uploader_id, :duration,
                         :thumbnail, :source_url, :resolved_url, :download_url,
                         :resolved_at, :play_kind, :content_type, :media_json,
-                        :source_md5, :description)
+                        :source_md5, :description,
+                        :bgm_url, :bgm_title, :bgm_author, :bgm_ext)
                 ON CONFLICT(id) DO UPDATE SET
                     platform     = excluded.platform,
                     title        = excluded.title,
@@ -1158,7 +1405,17 @@ class Store:
                     -- 正文冲掉。
                     description  = CASE WHEN excluded.description = ''
                                         THEN history.description
-                                        ELSE excluded.description END
+                                        ELSE excluded.description END,
+                    -- BGM 同理：抖音图文走 feed 接口时有 music，走浏览器模式时
+                    -- 可能拿不到；重新解析一次不该把已经存好的 BGM 冲成空。
+                    bgm_url      = CASE WHEN excluded.bgm_url = ''
+                                        THEN history.bgm_url ELSE excluded.bgm_url END,
+                    bgm_title    = CASE WHEN excluded.bgm_title = ''
+                                        THEN history.bgm_title ELSE excluded.bgm_title END,
+                    bgm_author   = CASE WHEN excluded.bgm_author = ''
+                                        THEN history.bgm_author ELSE excluded.bgm_author END,
+                    bgm_ext      = CASE WHEN excluded.bgm_ext = ''
+                                        THEN history.bgm_ext ELSE excluded.bgm_ext END
                 """,
                 row,
             )
@@ -1275,6 +1532,16 @@ def _ext_from_url(url: str, default: str) -> str:
     """
     m = re.search(r"\.(jpg|jpeg|png|webp|gif|mp4|mov|webm)(?:\?|$)", (url or "").lower())
     return f".{m.group(1)}" if m else default
+
+
+def _audio_ext(url: str, default: str = ".mp3") -> str:
+    """BGM 地址的扩展名：快手是 .m4a，抖音 CDN 没有扩展名但 mime 是 audio_mpeg。"""
+    low = (url or "").lower()
+    if ".m4a" in low or "audio_mp4" in low or "audio/mp4" in low:
+        return ".m4a"
+    if ".mp3" in low or "audio_mpeg" in low or "audio/mpeg" in low:
+        return ".mp3"
+    return default
 
 
 def _sniff_image_ext(path: str) -> str | None:
@@ -1814,6 +2081,12 @@ def _x_quality(ctype: str, media: list, data: dict) -> str:
     """
     if ctype == "live":
         return f"实况图 · 共 {len(media)} 项"
+    if ctype == "gif":
+        m = (media or [{}])[0] or {}
+        w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+        if len(media) == 1:
+            return f"动图 · {w}×{h}" if w and h else "动图"
+        return f"动图 · 共 {len(media)} 项"
     if ctype == "video":
         vw = int(data.get("width") or 0)
         vh = int(data.get("height") or 0)
@@ -1887,6 +2160,16 @@ class Engine:
     def cookie_file(self) -> str:
         return (self._user.get("cookies_file") or "").strip()
 
+    @property
+    def gallery_author_folder(self) -> bool:
+        """图集 / 图文是否按作者名建子目录（默认开，保持原有行为）。
+
+        关闭后所有图片直接落在下载根目录，文件名仍带「标题_序号」。
+        用「作者名」当目录是历史行为，但有些用户希望所有作品平铺在一个
+        目录里，靠文件名区分 —— 这是一个纯偏好，不该写死。
+        """
+        return bool(self._user.get("gallery_author_folder", True))
+
     def get_settings(self) -> dict:
         # 每次都重新探测一次输出目录，而不是读 __init__ 里缓存的那个值。
         #
@@ -1906,6 +2189,8 @@ class Engine:
             "cookies_present": bool(self.cookie_file) and os.path.isfile(self.cookie_file),
             # 下载时是否自动改写 MD5。默认关（见 set_rewrite_md5 的说明）
             "rewrite_md5_on_download": self.rewrite_md5_on_download,
+            # 图集 / 图文是否按作者名建子目录。默认开，与原行为一致。
+            "gallery_author_folder": self.gallery_author_folder,
         }
 
     def set_output_dir(self, path: str) -> dict:
@@ -1923,6 +2208,12 @@ class Engine:
         self._user["cookies_file"] = (path or "").strip()
         self._save_user()
         return self._user["cookies_file"]
+
+    def set_gallery_author_folder(self, enabled: bool) -> dict:
+        """图集保存位置：开 = 下载目录/作者名/…，关 = 直接下载目录/…。"""
+        self._user["gallery_author_folder"] = bool(enabled)
+        self._save_user()
+        return self.get_settings()
 
     # ---- 历史 ----
 
@@ -2216,6 +2507,13 @@ class Engine:
         公共参数不能省 —— 少了它接口会对部分视频忽略 aweme_id（见 DOUYIN_COMMON_PARAMS）。
         所以把它作为主方案，WebView 退居兜底（接口哪天被关掉还能顶上）。
         """
+        # 音频页链接（/music/<id>）走音乐详情接口，不当作作品解析。
+        # 必须先确认它不是作品链接：部分作品分享 URL 也会带 music_id 查询参数，
+        # 那种情况仍应按作品解析，不能被误判成音频。
+        if not douyin_video_id(url):
+            music_id = douyin_music_id(url)
+            if music_id:
+                return self._parse_douyin_music(url, music_id)
         try:
             return self._parse_douyin_via_api(url)
         except Exception as exc:  # noqa: BLE001
@@ -2232,6 +2530,76 @@ class Engine:
             "platform": "抖音",
             "source_url": url,
             "error": "抖音解析失败，已自动改用浏览器模式重试。\n" + detail,
+        }
+
+    def _parse_douyin_music(self, url: str, music_id: str) -> dict:
+        """抖音音频页：用 music/detail 公开接口取歌曲名、演唱者与音频直链。
+
+        与作品解析的区别：
+          · 结果不是视频，content_type=audio，界面显示歌曲卡片而不是播放器；
+          · 下载入口直接是「下载 BGM」，不需要选档位；
+          · 歌曲名优先取 music_diversion / matched_pgc_sound，而不是「@某某创作的原声」。
+        """
+        info = _douyin_music_detail(music_id)
+        if not info:
+            return {
+                "ok": False,
+                "error": "抖音音频解析失败：没有取到音频详情。\n"
+                         "（接口未返回 music_info）",
+            }
+        if info.get("prevent_download"):
+            return {"ok": False, "error": "这条音频没有开放下载（作者或平台已关闭）。"}
+
+        urls = ((info.get("play_url") or {}).get("url_list") or [])
+        audio_url = next((u for u in urls if u), "")
+        if not audio_url:
+            return {"ok": False, "error": "音频详情里没有可用的播放地址，可能已下架。"}
+
+        song_title, song_author = _douyin_song_meta(info)
+        title = song_title or (info.get("title") or "").strip() or "抖音音频"
+        author = song_author or (info.get("author") or "").strip()
+        cover = ""
+        for key in ("cover_large", "cover_hd", "cover_medium", "cover_thumb"):
+            urls = ((info.get(key) or {}).get("url_list") or [])
+            cover = next((u for u in urls if u), "")
+            if cover:
+                break
+        duration_sec = int(info.get("duration") or info.get("audition_duration") or 0)
+
+        rec = {
+            "id": f"music_{music_id}",
+            "platform": "抖音",
+            "title": title,
+            "description": "",
+            "uploader": author,
+            "uploader_id": info.get("owner_handle") or "",
+            "duration": duration_sec or None,
+            "thumbnail": cover,
+            "source_url": url,
+            # 音频也是完整可播地址；界面用 AudioBox 展示，不交给视频播放器
+            "resolved_url": audio_url,
+            "download_url": audio_url,
+            "resolved_at": int(time.time()),
+            "play_kind": "progressive",
+            "content_type": "audio",
+            "media_json": "",
+            "tiers": [],
+            "source_md5": "",
+            "bgm_url": audio_url,
+            "bgm_title": title,
+            "bgm_author": author,
+            "bgm_ext": _audio_ext(audio_url),
+        }
+        self.store.upsert(rec)
+        quality = "音频"
+        if duration_sec:
+            quality = f"音频 · {duration_sec // 60}:{duration_sec % 60:02d}"
+        return {
+            "ok": True,
+            **self._with_local_path(rec),
+            "quality": quality,
+            "filesize": "",
+            "via": "music",
         }
 
     def _parse_douyin_via_api(self, url: str) -> dict:
@@ -2367,6 +2735,8 @@ class Engine:
                     # 长文案（超过标题上限）保留，标题被截断的部分还能在正文里读到
                     "description": _norm_description(
                         target.get("desc"), target.get("desc") or ""),
+                    # BGM：图文/图集也有配乐，允许单独下载
+                    **_douyin_bgm(target, enrich=True),
                 }
                 self.store.upsert(rec)
                 quality = (f"实况图 · 共 {len(media)} 张" if ctype == "live"
@@ -2422,6 +2792,8 @@ class Engine:
             # 同图集分支：长文案的标题会被截断，全文留在正文里
             "description": _norm_description(
                 target.get("desc"), target.get("desc") or ""),
+            # BGM：原声直链。下载入口在解析结果卡片上，独立于视频档位。
+            **_douyin_bgm(target, enrich=True),
         }
         self.store.upsert(rec)
         return {
@@ -2448,6 +2820,16 @@ class Engine:
             final, html = _ks_fetch(url)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"打开快手页面失败：{type(exc).__name__}: {exc}"}
+
+        # 快手音频页（musicId/musicType）是 H5 + 签名接口，当前未做登录签名。
+        # 先给一句明确指引，别让它落到「暂不支持这种快手内容」的模糊报错里。
+        if "musicId=" in final or "music_id=" in final or "/sound" in final:
+            return {
+                "ok": False,
+                "error": "这是快手的音频页链接。快手音频页需要登录签名，当前版本请改为"
+                         "粘贴这条音频所在的作品链接 —— 作品链接会直接解析出 BGM，"
+                         "不需要登录。",
+            }
 
         pid = _ks_photo_id(final) or _ks_photo_id(url)
         # 桌面 UA / 直接贴 www 链接时落到的是 JS 壳页，换移动页再取一次
@@ -2485,6 +2867,8 @@ class Engine:
             "source_url": url,
             "resolved_at": int(time.time()),
             "source_md5": "",
+            # BGM：soundTrack / atlas.music 里取配乐直链
+            **_ks_bgm(photo),
         }
 
         if ptype == "VIDEO":
@@ -2697,7 +3081,28 @@ class Engine:
             "media_json": json.dumps(media, ensure_ascii=False) if media else "",
             "tiers": tiers,
             "source_md5": source_md5,
+            # 浏览器模式也可能从页面 SSR 里读到 music；Kotlin 侧会一并带过来
+            "bgm_url": data.get("bgm_url") or "",
+            "bgm_title": data.get("bgm_title") or "",
+            "bgm_author": data.get("bgm_author") or "",
+            "bgm_ext": data.get("bgm_ext") or "",
         }
+        # 浏览器模式 / 页面 SSR 常常没有 music 字段（实测混合图集就是如此），
+        # 或者只带「@某某创作的原声」。用作品号向 feed 补一次：先拿直链与原声名，
+        # 再让 enrich 查 music/detail 换真实歌曲名。拿不到就保持原样，不影响主结果。
+        if str(rec["id"]).isdigit() and (
+            not rec["bgm_url"]
+            or not rec["bgm_title"]
+            or _is_original_sound(rec["bgm_title"])
+        ):
+            try:
+                target = _douyin_feed_target(rec["id"])
+                bgm = _douyin_bgm(target, enrich=True) if target else {}
+            except Exception as exc:  # noqa: BLE001
+                bgm = {}
+                print(f"[douyin] 补 BGM 失败：{exc}")
+            if bgm:
+                rec.update(bgm)
         self.store.upsert(rec)
         if ctype == "images":
             quality = f"图文 · 共 {count} 张"
@@ -3033,6 +3438,101 @@ class Engine:
                 return cand
         return os.path.join(self._output_dir, f"{stem}.mp4")
 
+    def _unique_file(self, folder: str, stem: str, ext: str) -> str:
+        """在 folder 下找一个没被占用的文件名，重名按 (1)/(2)… 另存。"""
+        for n in range(100):
+            tag = f" ({n})" if n else ""
+            cand = os.path.join(folder, f"{stem}{tag}{ext}")
+            if not os.path.exists(cand):
+                return cand
+        return os.path.join(folder, f"{stem}{ext}")
+
+    def start_bgm_download(self, url: str) -> dict:
+        """单独下载一条作品的 BGM（背景音乐）。
+
+        与视频下载共用同一套下载状态：界面上的进度条 / 完成提示不需要为
+        BGM 再写一套。BGM 很小，直接 urllib 流式写盘即可，不必走 yt-dlp 或
+        Range 分块。
+        """
+        rec = next((r for r in self.store.all() if r.get("source_url") == url), None)
+        if not rec:
+            return {"ok": False, "error": "没有这条作品的记录，先解析一次。"}
+        bgm = (rec.get("bgm_url") or "").strip()
+        if not bgm:
+            return {"ok": False, "error": "这条作品没有可下载的背景音乐。"}
+
+        with self._dl_lock:
+            if self._dl_busy:
+                return {"ok": False, "error": "已经有一个下载任务在进行，等它完成再试。"}
+            self._dl_busy = True
+
+        def work() -> None:
+            try:
+                os.makedirs(self._output_dir, exist_ok=True)
+                bgm_title = (rec.get("bgm_title") or "").strip()
+                author = self._sanitize(rec.get("bgm_author") or "")
+                # 有真实歌曲名时，文件名直接用「歌曲名 - 演唱者」；
+                # 只有「@某某创作的原声」时才退回「作品标题 - 作者 - 原声」。
+                is_song = bool(bgm_title) and not bgm_title.startswith("@") \
+                    and "创作的原声" not in bgm_title and "的原声" not in bgm_title
+                if is_song:
+                    stem = f"{bgm_title} - {author}" if author else bgm_title
+                else:
+                    work = self._clip_title(
+                        rec.get("title") or "", MAX_NAME_BYTES - 80
+                    ) or str(rec.get("id") or "BGM")
+                    stem = f"{work} - {author} - 原声" if author else f"{work} - 原声"
+                ext = rec.get("bgm_ext") or _audio_ext(bgm)
+                stem = self._clip_title(stem, MAX_NAME_BYTES - len(ext) - 4)
+                dst = self._unique_file(self._output_dir, stem, ext)
+
+                headers = {"User-Agent": _BROWSER_UA}
+                if rec.get("platform") == "抖音":
+                    headers["Referer"] = "https://www.douyin.com/"
+                elif rec.get("platform") == "快手":
+                    headers["Referer"] = "https://www.kuaishou.com/"
+
+                self.dl_state.update(
+                    type="progress", active=True, percent=0,
+                    downloaded=0, total=0, speed=0, eta=None,
+                    # 清掉上一条视频任务的 URL：否则结果卡片会误以为
+                    # 「刚下载的就是这条视频」，把 BGM 的 mp3 当成本地产物去播。
+                    url="",
+                )
+                req = urllib.request.Request(bgm, headers=headers)
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    got = 0
+                    with open(dst, "wb") as f:
+                        while True:
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            got += len(chunk)
+                            self.dl_state.update(
+                                type="progress", active=True,
+                                percent=round(got / total * 100, 1) if total else 0,
+                                downloaded=got, total=total, speed=0, eta=None,
+                                url="",
+                            )
+                self.dl_state.update(
+                    type="done", active=False, path=dst, message="",
+                    percent=100.0, url="",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.dl_state.update(
+                    type="error", active=False,
+                    message=f"BGM 下载失败：{type(exc).__name__}: {exc}",
+                    url="",
+                )
+            finally:
+                with self._dl_lock:
+                    self._dl_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
     # 算瞬时速率用的滑动窗口长度（秒）。取 4 秒：再短会被一次卡顿带得跳，
     # 再长就又退回成累计平均值了。
     _RATE_WINDOW = 4.0
@@ -3299,15 +3799,37 @@ class Engine:
             self.store.set_video_url(rec.get("id") or "", best["url"])
         return rec
 
+    def _auto_rewrite_md5(self, path: str) -> None:
+        """开关打开时改写单个媒体文件的 MD5（图片 / GIF / 实况视频都适用）。
+
+        单张失败不影响整条任务：文件已经下好了，如实记一笔日志即可。
+        """
+        if not self.rewrite_md5_on_download or not os.path.isfile(path):
+            return
+        result = self.rewrite_md5(path)
+        if not result.get("ok"):
+            print(f"[md5] 改写失败（{os.path.basename(path)}）：{result.get('error')}")
+
+    @staticmethod
+    def _download_media_file(src: str, dst: str, headers: dict) -> None:
+        """把一个媒体地址流式写到 dst。失败抛异常，由调用方决定是否回退。"""
+        req = urllib.request.Request(src, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            with open(dst, "wb") as f:
+                shutil.copyfileobj(resp, f)
+
     def _download_media_list(self, url: str, rec: dict, only_index: int = 0) -> None:
-        """图文 / 图集 / 实况图：逐张存进「作者名」的子目录。
+        """图文 / 图集 / 实况图：逐张落盘。
 
         与视频不同，这类内容没有可合流的音视频，就是一个地址列表 —— 直接用
         urllib 取回即可，没必要也不该走 yt-dlp（yt-dlp 面对一条图片地址只会失败）。
 
-        命名规则（用户定的）：
-          目录 = 作者名；文件 = 标题_序号（实况图另有 **同名** 的 .mp4）。
-          目录同名不加编号，重名只在文件名上加 (1)(2)…
+        保存位置由「图集保存位置」开关决定：
+          · 开（默认）= 下载目录/作者名/，文件 = 标题_序号
+          · 关         = 下载目录/，文件 = 标题_序号_作者名
+        关闭开关时把作者写进文件名，避免不同作者的同名作品在同一目录里
+        互相覆盖，也仍然能一眼看出是谁的作品。
+        目录同名不加编号，重名只在文件名上加 (1)(2)…
 
         实况图那段「动」的视频必须和图片**同名**（`01.jpg` 配 `01.mp4`）：
           实测过，系统相册是靠「同名的图片 + 视频」来配对的；只要名字对不上，
@@ -3330,16 +3852,31 @@ class Engine:
                 )
                 return
 
-        # 目录固定用作者名：同一个作者的作品都收在同一个目录里。
+        # 目录按设置决定：作者子目录（默认）或直接放下载根目录。
         # 原先是重下就给目录加编号（「作者(1)」），用户反馈那不对 —— 他要的是
         # **文件名**重名才加后缀，目录不该因为重下就多出来一份。
-        folder = os.path.join(self._output_dir, self._dir_name(rec))
+        folder = (os.path.join(self._output_dir, self._dir_name(rec))
+                  if self.gallery_author_folder else self._output_dir)
         os.makedirs(folder, exist_ok=True)
-        # 文件名前缀 = 标题（超长时保核心、按字节裁并加省略号）
-        prefix = self._clip_title(rec.get("title") or "", MAX_NAME_BYTES - 24)
+        # 文件名前缀 = 标题（超长时保核心、按字节裁并加省略号）。
+        # 关掉作者子目录时，作者昵称作为后缀追加在「标题_序号」之后：
+        #   标题_01_作者.jpg
+        # 这样不同作者的同名作品放在同一目录里也不会撞名。
+        # 后缀本身也要计入 200 字节预算，先裁作者、再按剩余空间裁标题。
+        author = self._sanitize(rec.get("uploader") or "")
+        suffix = ""
+        if not self.gallery_author_folder and author:
+            encoded = author.encode("utf-8")
+            if len(encoded) > 60:
+                author = encoded[:60].decode("utf-8", "ignore").strip()
+            suffix = "_" + author
+        suffix_bytes = len(suffix.encode("utf-8"))
+        title_budget = max(20, MAX_NAME_BYTES - suffix_bytes - 24)
+        prefix = self._clip_title(rec.get("title") or "", title_budget)
         stem = (prefix + "_") if prefix else ""
-        # 这一批文件名若已被占用，就整批加一个 (1)/(2)…，规矩和视频那边一致
-        dup = self._dup_index(folder, stem, items)
+        # 这一批文件名若已被占用，就整批加一个 (1)/(2)…，规矩和视频那边一致。
+        # 重名编号放在作者后缀之后：标题_01_作者 (1).jpg。
+        dup = self._dup_index(folder, stem, items, suffix)
         tag = f" ({dup})" if dup else ""
 
         total = len(items)
@@ -3358,33 +3895,80 @@ class Engine:
             if not src:
                 continue
             kind = (item or {}).get("kind") or "image"
+            # X 的动图（type=gif）实际是无音轨 MP4。直接存成 .mp4 会被相册
+            # 当成普通视频，部分机型缩略图白屏、点开也没内容。转成真正的
+            # GIF 后相册按动图识别，也不会再出现「白屏视频」。
+            if kind == "gif":
+                tmp = os.path.join(folder, f".{stem}{i:02d}{suffix}{tag}.src.mp4")
+                gif_dst = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}.gif")
+                item_headers = headers
+                if "video.twimg.com" in src:
+                    item_headers = {**headers, "Referer": "https://x.com/"}
+                try:
+                    req = urllib.request.Request(src, headers=item_headers)
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        with open(tmp, "wb") as f:
+                            shutil.copyfileobj(resp, f)
+                    produced = gif_dst
+                    if self._convert_gif(tmp, gif_dst):
+                        os.remove(tmp)
+                    else:
+                        # 转换失败也要保住内容：退回 mp4，并如实写日志
+                        produced = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}.mp4")
+                        os.replace(tmp, produced)
+                        print(f"[gif] 第 {i} 张转换失败，已保留为 mp4")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[gif] 第 {i} 张下载失败：{exc}")
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    continue
+                # GIF 也是图片：开关打开时同样改写 MD5（实测尾部追加不影响解码）
+                self._auto_rewrite_md5(produced)
+                done += 1
+                self.dl_state.update(
+                    type="progress", active=True,
+                    percent=round(done / total * 100, 1),
+                    downloaded=done, total=total, speed=0, eta=None,
+                )
+                continue
             ext = _ext_from_url(src, ".mp4" if kind == "video" else ".jpg")
-            dst = os.path.join(folder, f"{stem}{i:02d}{tag}{ext}")
+            dst = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}{ext}")
             # 公众号文章里的视频项走 mpvideo.qpic.cn，必须带微信自己的 Referer；
             # 图片（mmbiz.qpic.cn）反过来不带也没事，保持平台默认头即可。
             item_headers = headers
             if "mpvideo.qpic.cn" in src:
                 item_headers = {**headers, "Referer": WECHAT_REFERER}
             try:
-                req = urllib.request.Request(src, headers=item_headers)
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    with open(dst, "wb") as f:
-                        shutil.copyfileobj(resp, f)
+                self._download_media_file(src, dst, item_headers)
             except Exception as exc:  # noqa: BLE001
-                # 单张失败不该让整条任务断掉：能下几张是几张，最后如实报数
-                print(f"[douyin] 第 {i} 张下载失败：{exc}")
-                continue
+                # 小红书原图（fileId 直链）万一失效，退回解析时一并带回来的
+                # H5 展示图 —— 同一张图的不同档位，文件名保持不变。
+                fallback = (item or {}).get("fallback") or ""
+                if fallback and fallback != src:
+                    try:
+                        self._download_media_file(fallback, dst, item_headers)
+                        print(f"[media] 第 {i} 张原图失败，已回退展示图：{exc}")
+                    except Exception as exc2:  # noqa: BLE001
+                        print(f"[douyin] 第 {i} 张下载失败：{exc2}")
+                        continue
+                else:
+                    # 单张失败不该让整条任务断掉：能下几张是几张，最后如实报数
+                    print(f"[douyin] 第 {i} 张下载失败：{exc}")
+                    continue
 
             # 地址里常常没有扩展名，落盘先按默认的 .jpg 猜。猜错了相册会把
             # 分辨率显示成 0×0，所以下完按文件头改回真实扩展名（内容不动）。
+            produced = dst
             if kind != "video":
                 real = _sniff_image_ext(dst)
                 if real and real != ext.lower():
-                    fixed = os.path.join(folder, f"{stem}{i:02d}{tag}{real}")
+                    fixed = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}{real}")
                     os.replace(dst, fixed)
+                    produced = fixed
 
             live = (item or {}).get("live") or ""
             if live:
+                live_dst = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}.mp4")
                 try:
                     live_headers = headers
                     if "bcvideo.qpic.cn" in live:
@@ -3396,11 +3980,15 @@ class Engine:
                         }
                     req = urllib.request.Request(live, headers=live_headers)
                     with urllib.request.urlopen(req, timeout=60) as resp:
-                        with open(os.path.join(folder, f"{stem}{i:02d}{tag}.mp4"), "wb") as f:
+                        with open(live_dst, "wb") as f:
                             shutil.copyfileobj(resp, f)
+                    self._auto_rewrite_md5(live_dst)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[douyin] 第 {i} 张的实况视频下载失败：{exc}")
 
+            # 图片与实况视频都算「下载下来的文件」，开关打开时一并改写。
+            # 改写只动元数据/尾部字节，文件名不变，图片与视频仍然同名配对。
+            self._auto_rewrite_md5(produced)
             done += 1
             self.dl_state.update(
                 type="progress", active=True,
@@ -3419,6 +4007,31 @@ class Engine:
         self.store.set_local_path(url, folder)
         self.dl_state.update(type="done", active=False, path=folder,
                              message="", percent=100.0)
+
+    def _convert_gif(self, src: str, dst: str) -> bool:
+        """把 X 的无声 MP4 转成真正的 GIF。
+
+        用两级调色板（palettegen/paletteuse）避免直接转 GIF 时的色带与抖动。
+        X 的动图一般只有几秒、几百像素，转码开销很小；失败就返回 False，
+        调用方保留原 MP4，内容不丢。
+        """
+        exe = self._ffmpeg or "ffmpeg"
+        vf = ("fps=15,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];"
+              "[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
+        try:
+            proc = subprocess.run(
+                [exe, "-y", "-i", src, "-vf", vf, "-loop", "0", dst],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+            )
+            ok = (proc.returncode == 0 and os.path.exists(dst)
+                  and os.path.getsize(dst) > 0)
+            if not ok:
+                print(f"[gif] ffmpeg 退出码 {proc.returncode}："
+                      f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
+            return ok
+        except Exception as exc:  # noqa: BLE001
+            print(f"[gif] 调用 ffmpeg 失败：{exc}")
+            return False
 
     @staticmethod
     def _sanitize(raw: str) -> str:
@@ -3468,12 +4081,15 @@ class Engine:
         return (cut or src[:1]) + ell
 
     @staticmethod
-    def _dup_index(folder: str, stem: str, items) -> int:
+    def _dup_index(folder: str, stem: str, items, suffix: str = "") -> int:
         """这一批文件名有没有被占用的；占了就返回下一个可用编号（0 = 不用加）。
 
         按「整批」判断、而不是逐个文件各自决定 —— 否则同一批里会出现
         「有的带 (1)、有的不带」，看着像出错了。规矩和视频那边一样：
         重名只在扩展名前加编号，目录本身不动。
+
+        [suffix] 是关闭作者子目录时追加的「_作者名」，必须参与重名判断，
+        否则同名同作者重复下载时会算出「没被占用」而覆盖旧文件。
         """
         if not os.path.isdir(folder):
             return 0
@@ -3481,7 +4097,7 @@ class Engine:
         taken = {os.path.splitext(x)[0] for x in os.listdir(folder)}
         for n in range(0, 100):
             tag = f" ({n})" if n else ""
-            if not any(f"{stem}{i:02d}{tag}" in taken for i, _ in items):
+            if not any(f"{stem}{i:02d}{suffix}{tag}" in taken for i, _ in items):
                 return n
         return 0
 
@@ -3531,7 +4147,7 @@ class Engine:
             # 公众号视频直链是页面现签发的，过期就 403。下载前换一次新地址。
             if rec and rec.get("platform") == "微信公众号":
                 rec = self._refresh_wechat_rec(rec)
-            if rec and rec.get("media_json") and rec.get("content_type") in ("images", "live"):
+            if rec and rec.get("media_json") and rec.get("content_type") in ("images", "live", "gif"):
                 self._download_media_list(url, rec, index)
                 return
 
@@ -4095,6 +4711,11 @@ def set_rewrite_md5(enabled: bool) -> str:
     return json.dumps(_get().set_rewrite_md5(enabled), ensure_ascii=False)
 
 
+def set_gallery_author_folder(enabled: bool) -> str:
+    """设置「图集按作者分文件夹」，返回最新设置。"""
+    return json.dumps(_get().set_gallery_author_folder(enabled), ensure_ascii=False)
+
+
 def list_downloads() -> str:
     """已下载、且文件还在本地的记录（含平台自报 MD5 与实际 MD5）—— MD5 页用。"""
     return json.dumps(_get().list_downloads(), ensure_ascii=False)
@@ -4128,6 +4749,11 @@ def parse_url(url: str) -> str:
 def start_download(url: str, index: int = 0, spec: str = "") -> str:
     """[spec] 是界面选中的下载档位（JSON 字符串）；空串表示用引擎默认档。"""
     return json.dumps(_get().start_download(url, index, spec), ensure_ascii=False)
+
+
+def start_bgm_download(url: str) -> str:
+    """单独下载一条作品的 BGM；与视频共用下载状态。"""
+    return json.dumps(_get().start_bgm_download(url), ensure_ascii=False)
 
 
 def get_download_state() -> str:

@@ -422,6 +422,57 @@ fun LocalPlayerView(path: String, controls: Boolean, modifier: Modifier = Modifi
 }
 
 /**
+ * 音频页解析结果的展示块。
+ *
+ * 音频没有画面，交给视频播放器只会得到一块黑屏；这里用封面 + 歌名 + 作者
+ * 做成一张「歌曲卡」，让用户一眼确认下的是哪首歌。
+ */
+@Composable
+fun AudioBox(video: Video, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(180.dp)
+            .clip(RoundedCornerShape(Dim.radiusSm))
+            .background(tone.surfaceHover),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (video.thumbnail.isNotBlank()) {
+            AsyncImage(
+                model = video.thumbnail,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().alpha(0.35f),
+                contentScale = ContentScale.Crop,
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(Dim.screenPadding),
+        ) {
+            androidx.compose.material3.Text(
+                "♪",
+                fontSize = Font.viewTitle,
+                color = tone.accent,
+            )
+            androidx.compose.material3.Text(
+                video.title,
+                fontSize = Font.cardTitle,
+                color = tone.text,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+            )
+            if (video.uploader.isNotBlank()) {
+                androidx.compose.material3.Text(
+                    video.uploader,
+                    fontSize = Font.meta,
+                    color = tone.textMuted,
+                )
+            }
+        }
+    }
+}
+
+/**
  * 图文 / 图集 / 实况图的浏览区。
  *
  * 为什么不用播放器：这类内容没有可播的视频流（实况图虽有一段动效，但主体是图），
@@ -478,12 +529,27 @@ fun GalleryBox(
         ) {
             HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
                 val item = media[page]
-                if (item.kind == "video") {
-                    // X 的媒体列表里会混进视频（多视频 / 图文混排）。它没有静态图可垫，
-                    // 就直接播；同样只播当前页，翻走即释放，否则相邻几页会一起出声。
+                if (item.kind == "video" || item.kind == "gif") {
+                    // X 的媒体列表里会混进视频 / 动图。动图（GIF）在接口里同样是
+                    // 一段无声 mp4：预览时循环播放，视频则带控件、播完即停。
+                    // 静态封面先垫在底下，避免第一帧出来前闪黑。
                     if (page == pagerState.currentPage) {
                         val vr = if (item.height > 0) item.width.toFloat() / item.height else 0f
-                        LiveMotion(item.url, vr, Modifier.fillMaxSize(), loop = false, controls = true)
+                        Box(Modifier.fillMaxSize()) {
+                            if (item.thumb.isNotBlank()) {
+                                AsyncImage(
+                                    model = item.thumb,
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Fit,
+                                )
+                            }
+                            LiveMotion(
+                                item.url, vr, Modifier.fillMaxSize(),
+                                loop = item.kind == "gif",
+                                controls = item.kind == "video",
+                            )
+                        }
                     } else {
                         Box(Modifier.fillMaxSize())
                     }
@@ -554,7 +620,11 @@ fun GalleryBox(
             ) {
                 androidx.compose.material3.Text(
                     "${pagerState.currentPage + 1}/${media.size}" +
-                        if (video.contentType == "live") " · 实况" else "",
+                        when (video.contentType) {
+                            "live" -> " · 实况"
+                            "gif" -> " · 动图"
+                            else -> ""
+                        },
                     color = Color.White,
                     fontSize = Font.tabBadge,
                 )
