@@ -211,6 +211,7 @@ class DouyinActivity : Activity() {
                         val r = DouyinParser.parseDetail(body, shareUrl, expectedId)
                         when (r) {
                             is DouyinDetail.Video -> deliver(r.payload.toString())
+                            is DouyinDetail.Note -> deliver(r.payload.toString())
                             // 服务端明确说这条作品看不了（仅自己可见 / 已删除）：
                             // 这是定论，立刻如实回给用户，不让他干等超时
                             is DouyinDetail.Unavailable -> deliver(null, r.message)
@@ -428,6 +429,7 @@ class DouyinActivity : Activity() {
                 .getOrNull() ?: return
             when (r) {
                 is DouyinDetail.Video -> deliver(r.payload.toString())
+                is DouyinDetail.Note -> deliver(r.payload.toString())
                 is DouyinDetail.Unavailable -> deliver(null, r.message)
                 DouyinDetail.None -> Unit
             }

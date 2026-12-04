@@ -838,6 +838,15 @@ def _ks_video_tiers(photo: dict) -> list[dict]:
     编码不猜：网页数据里没有 vcodec 字段，标签就只写分辨率。
     """
     best: dict[int, tuple[int, str]] = {}
+    # mainMvUrls 是同一段视频的多个 CDN 源（竞品界面上的「源 1/源 2」）。
+    # manifest 里不一定带多源，所以这里把它记成每个档位的备用地址：
+    # 主地址失败时自动换下一个，不要求用户手动切源。
+    main_alts: list[str] = []
+    for item in photo.get("mainMvUrls") or []:
+        u = str((item or {}).get("url") or "")
+        if u and u not in main_alts:
+            main_alts.append(u)
+
     for group in (photo.get("manifest") or {}).get("adaptationSet") or []:
         for rep in group.get("representation") or []:
             url = str(rep.get("url") or "")
@@ -855,8 +864,12 @@ def _ks_video_tiers(photo: dict) -> list[dict]:
             if old is None or bitrate > old[0]:
                 best[height] = (bitrate, url)
 
-    rows = [{"height": h, "vcodec": "", "filesize": None, "url": u, "selector": ""}
-            for h, (_, u) in best.items()]
+    rows = []
+    for h, (_, u) in best.items():
+        rows.append({
+            "height": h, "vcodec": "", "filesize": None, "url": u, "selector": "",
+            "alts": [x for x in main_alts if x != u],
+        })
     # 兜底：manifest 为空时（老作品）用 mainMvUrls 那条默认流
     if not rows:
         seen: set[str] = set()
@@ -864,8 +877,10 @@ def _ks_video_tiers(photo: dict) -> list[dict]:
             url = str((item or {}).get("url") or "")
             if url and url not in seen:
                 seen.add(url)
-                rows.append({"height": 0, "vcodec": "", "filesize": None,
-                             "url": url, "selector": ""})
+                rows.append({
+                    "height": 0, "vcodec": "", "filesize": None, "url": url, "selector": "",
+                    "alts": [x for x in main_alts if x != url],
+                })
     rows.sort(key=lambda r: r["height"], reverse=True)
     for r in rows:
         r["label"] = _tier_label(r["height"], r["vcodec"], r["filesize"])
@@ -891,8 +906,12 @@ def _ks_atlas_media(photo: dict) -> list[dict]:
         if not path:
             continue
         size = sizes[i] if i < len(sizes) else {}
+        # 同一张图在多个 CDN 上都有副本。主地址取第一个，其余作为 alts：
+        # 下载失败时自动换下一个，不要求用户重新解析。
+        urls = [f"https://{cdn}{path}" for cdn in cdns]
         media.append({
-            "url": f"https://{cdns[0]}{path}",
+            "url": urls[0],
+            "alts": urls[1:],
             "width": int((size or {}).get("w") or 0),
             "height": int((size or {}).get("h") or 0),
             "live": "",
@@ -3938,23 +3957,34 @@ class Engine:
             item_headers = headers
             if "mpvideo.qpic.cn" in src:
                 item_headers = {**headers, "Referer": WECHAT_REFERER}
-            try:
-                self._download_media_file(src, dst, item_headers)
-            except Exception as exc:  # noqa: BLE001
-                # 小红书原图（fileId 直链）万一失效，退回解析时一并带回来的
-                # H5 展示图 —— 同一张图的不同档位，文件名保持不变。
-                fallback = (item or {}).get("fallback") or ""
-                if fallback and fallback != src:
-                    try:
-                        self._download_media_file(fallback, dst, item_headers)
-                        print(f"[media] 第 {i} 张原图失败，已回退展示图：{exc}")
-                    except Exception as exc2:  # noqa: BLE001
-                        print(f"[douyin] 第 {i} 张下载失败：{exc2}")
-                        continue
-                else:
-                    # 单张失败不该让整条任务断掉：能下几张是几张，最后如实报数
-                    print(f"[douyin] 第 {i} 张下载失败：{exc}")
-                    continue
+            # 同一个文件可能有多个 CDN 地址（快手 alts）或原图/展示图两档
+            # （小红书 fallback）。按顺序试，成功即停，文件名保持不变。
+            candidates = [src]
+            for alt in (item or {}).get("alts") or []:
+                if alt and alt not in candidates:
+                    candidates.append(alt)
+            fb = (item or {}).get("fallback") or ""
+            if fb and fb not in candidates:
+                candidates.append(fb)
+            last_err = None
+            downloaded = False
+            for ci, cand in enumerate(candidates):
+                try:
+                    self._download_media_file(cand, dst, item_headers)
+                    if ci:
+                        print(f"[media] 第 {i} 张已切换备用地址：{cand[:100]}")
+                    downloaded = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+            if not downloaded:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                # 单张失败不该让整条任务断掉：能下几张是几张，最后如实报数
+                print(f"[douyin] 第 {i} 张下载失败：{last_err}")
+                continue
 
             # 地址里常常没有扩展名，落盘先按默认的 .jpg 猜。猜错了相册会把
             # 分辨率显示成 0×0，所以下完按文件头改回真实扩展名（内容不动）。
@@ -4153,16 +4183,49 @@ class Engine:
 
             target = self._download_target(url, spec)
 
-            # 直链（抖音 / X 的作品地址）：自己用 Range 分块并行下。
+            # 备用地址：快手同一段视频有多个 CDN（竞品界面上的「源 1/源 2」）。
+            # 主地址失败时自动按顺序换下一个，不要求用户手动切源。
+            alts: list[str] = []
+            try:
+                tiers = rec.get("tiers") if rec else []
+                if isinstance(tiers, str):
+                    tiers = json.loads(tiers or "[]")
+                if spec and spec.get("url"):
+                    for t in tiers or []:
+                        if (t or {}).get("url") == target:
+                            alts = list((t or {}).get("alts") or [])
+                            break
+                if not alts and tiers:
+                    alts = list((tiers[0] or {}).get("alts") or [])
+                if spec and isinstance(spec.get("alts"), list):
+                    alts = list(spec["alts"]) or alts
+            except Exception as exc:  # noqa: BLE001
+                print(f"[engine] 读取备用地址失败：{exc}")
+                alts = []
+            targets = [target] + [u for u in alts if u and u != target]
+
+            # 直链（抖音 / X / 快手）：自己用 Range 分块并行下。
             # 交给 yt-dlp 只会走单连接整文件拉，concurrent_fragment_downloads
             # 对整文件传输不起作用 —— 这是这条路上唯一能真正提速的口子。
             # 拼不出文件名（库里没有这条记录）时不动它，退回 yt-dlp，行为与以前一致。
             if any(host in target for host in DIRECT_URL_HOSTS):
                 direct_path = self._direct_output_path(target, rec)
                 if direct_path:
-                    self._download_direct(target, direct_path)
-                    self._finish_download(url, direct_path)
-                    return
+                    last_err = None
+                    for cand in targets:
+                        try:
+                            self._download_direct(cand, direct_path)
+                            if cand != target:
+                                print(f"[engine] 主地址失败，已切换备用地址：{cand[:100]}")
+                            self._finish_download(url, direct_path)
+                            return
+                        except Exception as exc:  # noqa: BLE001
+                            last_err = exc
+                            try:
+                                os.remove(direct_path)
+                            except OSError:
+                                pass
+                    raise last_err or RuntimeError("所有备用地址都下载失败")
 
             opts = self._base_opts(target)
             # yt-dlp 型档位：把用户选的规格翻译成格式选择表达式。

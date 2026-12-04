@@ -11,8 +11,11 @@ import org.json.JSONObject
  * 前者是定论（该立刻如实告知），后者只是还没拦到（该继续等）。
  */
 sealed class DouyinDetail {
-    /** 拿到作品数据，payload 直接交给引擎的 save_douyin 入库。 */
+    /** 拿到视频作品数据，payload 直接交给引擎的 save_douyin 入库。 */
     data class Video(val payload: JSONObject) : DouyinDetail()
+
+    /** 拿到图文 / 图集 / 实况作品数据（详情接口的 images 分支）。 */
+    data class Note(val payload: JSONObject) : DouyinDetail()
 
     /** 服务端明确说这条作品看不了（仅自己可见 / 已删除 / 审核中）。 */
     data class Unavailable(val message: String) : DouyinDetail()
@@ -81,6 +84,15 @@ object DouyinParser {
         if (expectedId.isNotBlank() && id.isNotBlank() && id != expectedId) {
             return DouyinDetail.None
         }
+        // 图文 / 图集 / 实况：详情接口的 images 分支。
+        // 必须排在 video 前面 —— 笔记的 video 往往只是 BGM 占位（duration=0），
+        // 按视频处理会得到「黑屏、有声、0 秒」的错误结果。
+        detail.optJSONArray("images")?.let { images ->
+            if (images.length() > 0) {
+                buildNotePayload(detail, images, sourceUrl, id.ifBlank { expectedId })
+                    ?.let { return DouyinDetail.Note(it) }
+            }
+        }
         val video = detail.optJSONObject("video") ?: return DouyinDetail.None
 
         val author = detail.optJSONObject("author") ?: JSONObject()
@@ -123,6 +135,124 @@ object DouyinParser {
                 put("video_raw", video.toString())
             }
         )
+    }
+
+    /**
+     * 详情接口的图文 / 图集 / 实况分支。
+     *
+     * 详情接口与 SSR 的字段命名不一样：详情多是 snake_case（`url_list` /
+     * `play_addr`），SSR 是 camelCase（`urlList` / `playAddr`）。这里两种都兼容，
+     * 避免抖音改一次字段名就丢图。
+     */
+    private fun buildNotePayload(
+        detail: JSONObject,
+        images: JSONArray,
+        sourceUrl: String,
+        id: String,
+    ): JSONObject? {
+        val media = JSONArray()
+        var cover = ""
+        var liveCount = 0
+        for (i in 0 until images.length()) {
+            val img = images.optJSONObject(i) ?: continue
+            val url = bestImageUrl(img) ?: continue
+            if (cover.isBlank()) cover = url
+            val live = detailLiveUrl(img)
+            if (live.isNotBlank()) liveCount++
+            media.put(
+                JSONObject().apply {
+                    put("url", url)
+                    put("width", img.optInt("width"))
+                    put("height", img.optInt("height"))
+                    put("live", live)
+                    put("kind", "image")
+                }
+            )
+        }
+        if (media.length() == 0) return null
+
+        val author = detail.optJSONObject("author") ?: JSONObject()
+        val music = detail.optJSONObject("music")
+        // 与主文档同一口径：每一张都带动效才算实况图，避免普通图集里
+        // 只有一张带视频就被整条判成实况。
+        val ctype = if (liveCount > 0 && liveCount == media.length()) "live" else "images"
+        return JSONObject().apply {
+            put("id", id)
+            put("title", detail.optString("desc"))
+            put("description", detail.optString("desc"))
+            put("uploader", author.optString("nickname"))
+            put(
+                "uploader_id",
+                author.optString("unique_id").ifBlank { author.optString("short_id") },
+            )
+            put("duration", JSONObject.NULL)
+            put("thumbnail", cover)
+            put("source_url", sourceUrl)
+            put("content_type", ctype)
+            put("bgm_url", musicPlayUrl(music))
+            put("bgm_title", bgmTitle(music))
+            put("bgm_author", bgmAuthor(music))
+            put("bgm_ext", ".mp3")
+            put("media", media)
+        }
+    }
+
+    /** 详情接口图片：`url_list`（snake）与 `urlList`（camel）都兼容。 */
+    private fun bestImageUrl(img: JSONObject): String? {
+        val urls = img.optJSONArray("url_list") ?: img.optJSONArray("urlList") ?: return null
+        var best = ""
+        var bestScore = Long.MIN_VALUE
+        for (i in 0 until urls.length()) {
+            val u = urls.optString(i)
+            if (u.isBlank()) continue
+            val score = imageScore(u)
+            if (score > bestScore) {
+                bestScore = score
+                best = u
+            }
+        }
+        return best.ifBlank { null }
+    }
+
+    /**
+     * 图片变体打分：像素面积 → q 值 → 容器格式。
+     *
+     * 与 Python 侧 `_image_url_score` 保持同一优先级，避免同一张图在
+     * 「详情 JSON」和「SSR HTML」两条路上选出不同变体。
+     */
+    private fun imageScore(url: String): Long {
+        val m = Regex("~tplv-[^:]+:(\\d+):(\\d+):q(\\d+)").find(url)
+        val w = m?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val h = m?.groupValues?.getOrNull(2)?.toLongOrNull() ?: 0L
+        val q = m?.groupValues?.getOrNull(3)?.toLongOrNull() ?: 0L
+        val low = url.lowercase()
+        val ext = when {
+            low.contains(".jpeg") || low.contains(".jpg") -> 3L
+            low.contains(".webp") -> 2L
+            else -> 1L
+        }
+        return w * h * 1000L + q * 10L + ext
+    }
+
+    /** 详情接口的实况动效：`video.play_addr.url_list[0]` 或 `playAddr[0].src`。 */
+    private fun detailLiveUrl(img: JSONObject): String {
+        val video = img.optJSONObject("video") ?: return ""
+        video.optJSONObject("play_addr")
+            ?.optJSONArray("url_list")
+            ?.optString(0)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        video.optJSONArray("playAddr")
+            ?.optJSONObject(0)
+            ?.optString("src")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        video.optJSONObject("playAddr")
+            ?.optJSONArray("url_list")
+            ?.optString(0)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        return ""
     }
 
     // ==================== 主文档（页面）解析 ====================
