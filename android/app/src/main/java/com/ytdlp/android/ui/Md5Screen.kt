@@ -70,7 +70,7 @@ private val SizeAccent = Color(0xFFE8590C)
  * MD5 页：选一份本机媒体 → 看信息 → 改 MD5 → 预览并保存。
  *
  * 与 v1.0.4 那版的根本区别：那时只有一份「本应用下载过的视频」列表，改也是**原地改**；
- * 现在主流程是「从相册里挑一份」，已下载列表退成次要分区（点一条也能进同一条流程）。
+ * 现在主流程是「从相册里挑一份」。旧的已下载列表入口已经从界面移除，相关代码保留备用。
  *
  * 三条贯穿整页的规矩：
  *  1. **原件全程不动** —— 挑中的东西先整份复制进缓存，改的是这份副本，保存时另存新文件。
@@ -82,9 +82,6 @@ private val SizeAccent = Color(0xFFE8590C)
 @Composable
 fun Md5Screen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val state by vm.md5.collectAsStateWithLifecycle()
-
-    // 切进来刷一次列表。MD5 页是「我已经下过什么」的视图，没必要在启动时就白读一遍。
-    LaunchedEffect(Unit) { vm.refreshDownloads() }
 
     // 一次性提示显示完就清掉（与设置页同一套做法），避免转屏后又弹一次
     LaunchedEffect(state.notice) {
@@ -124,7 +121,7 @@ fun Md5Screen(vm: AppViewModel, modifier: Modifier = Modifier) {
     ) {
         when (state.stage) {
             Md5Stage.Entry -> EntryStage(
-                state, vm,
+                state,
                 onPickVideo = {
                     gated {
                         pickVideo.launch(
@@ -171,11 +168,10 @@ fun Md5Screen(vm: AppViewModel, modifier: Modifier = Modifier) {
     }
 }
 
-/** 入口页：虚线选择框 + 一句说明 + 已下载视频（次要分区）。 */
+/** 入口页：虚线选择框 + 一句说明。 */
 @Composable
 private fun EntryStage(
     state: Md5Ui,
-    vm: AppViewModel,
     onPickVideo: () -> Unit,
     onPickImage: () -> Unit,
 ) {
@@ -192,23 +188,6 @@ private fun EntryStage(
     }
 
     NoticeArea(state)
-
-    if (state.items.isNotEmpty()) {
-        Text(
-            "已下载的视频",
-            fontSize = Font.cardTitle,
-            fontWeight = FontWeight.SemiBold,
-            color = tone.text,
-        )
-        Hint("点一条也能改它的 MD5。改的是副本，原文件不会被改动。")
-        state.items.forEach { item ->
-            DownloadCard(
-                item = item,
-                enabled = !state.working,
-                onClick = { vm.pickMd5FromPath(item.path) },
-            )
-        }
-    }
 }
 
 /** 虚线选择框。 */
