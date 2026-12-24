@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ytdlp.android.BuildConfig
 import com.ytdlp.android.FeedbackActivity
+import com.ytdlp.android.LiveDiagActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -145,34 +146,7 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             }
         }
 
-        // ---- 图集保存位置 ----
-        // 和实况页的「生成单文件动态照片」一样是二选一开关：开着时按作者名
-        // 建子目录（历史行为），关掉后所有图片平铺在下载根目录。
-        Card {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "图集按作者分文件夹",
-                        fontSize = Font.body,
-                        fontWeight = FontWeight.Medium,
-                        color = tone.text,
-                    )
-                    Text(
-                        if (s.galleryAuthorFolder) {
-                            "下载 / 作者名 / 标题_01.jpg"
-                        } else {
-                            "下载 / 标题_01_作者.jpg（不建作者子目录）"
-                        },
-                        fontSize = Font.hint,
-                        color = tone.textMuted,
-                    )
-                }
-                Switch(
-                    checked = s.galleryAuthorFolder,
-                    onCheckedChange = { vm.setGalleryAuthorFolder(it) },
-                )
-            }
-        }
+        // 「图集按作者分文件夹」已移到解析页的下载区，下载前即可看到状态并切换。
 
         // ---- Cookie ----
         Card {
@@ -230,6 +204,26 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 onClick = {
                     runCatching {
                         context.startActivity(Intent(context, FeedbackActivity::class.java))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        // ---- 实况诊断（测试） ----
+        Card {
+            FieldLabel("实况诊断（测试）")
+            Spacer12()
+            Hint(
+                "生成四种实况图测试样本，用来确认当前手机的系统相册支持哪种格式，" +
+                    "并导出一份包含机型、系统版本与媒体库字段的诊断报告。"
+            )
+            Spacer12()
+            GhostButton(
+                text = "打开实况诊断",
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(context, LiveDiagActivity::class.java))
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -389,11 +383,12 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             Hint(
                 markedBold(
                     "**图集保存位置**\n" +
-                        "开启「图集按作者分文件夹」时，图片保存到「下载 / 作者名 / 标题_01.jpg」；" +
+                        "解析页下载区的「图集按作者分文件夹」开启时，图片保存到「下载 / 作者名 / 标题_01.jpg」；" +
                         "关闭后直接保存到「下载 / 标题_01_作者.jpg」，不再创建作者子目录，" +
                         "作者昵称会追加在「标题_序号」之后，不同作者的同名作品也不会互相覆盖。\n" +
-                        "实况图始终是「图片 + 同名视频」两个文件，请不要手动改名 —— " +
-                        "相册靠同名配对识别动效。"
+                        "vivo / iQOO 及其他未验证品牌的实况图是「图片 + 同名视频」两个文件，" +
+                        "请不要手动改名 —— 相册靠同名配对识别动效；" +
+                        "小米 / 红米 / POCO 默认只生成一个内嵌视频的 jpg 文件。"
                 )
             )
             Spacer12()
@@ -417,10 +412,13 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         "选了图片时只校验画幅比例（宽高比），分辨率不同没关系；比例不同会导致" +
                         "相册播放时画面跳变。文件名留空时自动用「素材名_实况」，保存时再拼时间，" +
                         "例如 xxx_实况_20261024_101530.jpg。原件全程不动，成品另存到下载目录。\n" +
-                        "「生成单文件动态照片」关闭（默认）：生成同名的一图一视频，vivo / 红米" +
-                        "实测可用；打开：生成一个 .jpg，视频嵌在文件末尾并用 XMP 声明，小米 HyperOS " +
-                        "官方支持，OPPO（含一加 / realme）、华为 / 荣耀、原生 Android 按规范实现但" +
-                        "尚未真机实测；vivo 相册不读 XMP，建议保持关闭。"
+                        "合成方式按当前机型自动判断，普通界面不再提供手动切换：" +
+                        "vivo / iQOO 生成同名一图一视频并写 vivo 私有尾段与 live_photo 字段；" +
+                        "小米 / 红米 / POCO 生成单个 .jpg（视频嵌在文件末尾并用 XMP 声明）；" +
+                        "其他品牌（OPPO / 一加 / realme、华为 / 荣耀、Google / Pixel、三星等）" +
+                        "尚未真机验证，保持同名一图一视频的保守方案。\n" +
+                        "调试需要时可在实况页底部展开「实况图合成方式（开发者）」临时覆盖成 A/B/C/D，" +
+                        "手动选择只在本次进入实况页期间有效，离开页面自动恢复跟随品牌。"
                 )
             )
         }
@@ -434,11 +432,12 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             // 既不准确，也让用户遇到问题时不知道该往哪个方向想。
             Hint(
                 // 支持范围放最前面：这是用户最需要先知道的一条，比技术栈重要得多。
-                "抖音、小红书的图文、图集、实况图都已支持（实况图会存成「图片 + 同名视频」两个文件）。\n" +
-                    "关于实况图在相册里的显示：目前只在一台 vivo 手机上实测通过 —— " +
-                    "相册能不能把它认成会动的实况图，取决于各品牌系统里那个「动态照片」字段叫什么，" +
-                    "各家并不统一，所以其他品牌不保证相册能识别。" +
-                    "但图片和视频两个文件一定会完整保存，任何手机都能正常查看和播放。\n" +
+                "抖音、小红书的图文、图集、实况图都已支持（vivo / iQOO 存成同名图片 + 视频两个文件，" +
+                    "小米 / 红米 / POCO 默认存成单个动态照片文件，其他品牌保守存成两个文件）。\n" +
+                    "关于实况图在相册里的显示：vivo / iQOO 与红米 HyperOS 已真机验证 —— " +
+                    "相册能不能把它认成会动的实况图，取决于各品牌系统认哪种格式，" +
+                    "各家并不统一，所以其他品牌暂不保证相册能识别。" +
+                    "但图片和视频一定会完整保存，任何手机都能正常查看和播放。\n" +
                     "另外：实况图要在相册里生效，需要把文件存进系统公共目录（也就是要授予存储权限）；" +
                     "没有权限时会存进应用私有目录，那里相册看不到。\n" +
                     // 「由 yt-dlp 完成」不能一棒子打死：抖音、小红书、X 各有自己的链路

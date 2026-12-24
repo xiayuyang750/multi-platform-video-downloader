@@ -5,6 +5,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- 实况诊断测试页读取自己生成的样本行、探测 MediaStore 字段用；
+         正式版本移除诊断功能时一并删除。 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <!--
       「所有文件访问权限」：yt-dlp 走普通文件 API 写文件，而 Android 11+
       的分区存储不让应用直接用路径写公共目录。没有它就只能落到应用私有目录
@@ -99,6 +107,13 @@
             android:exported="false"
             android:label="意见反馈"
             android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Ytdlp" />
+
+        <!-- 实况格式诊断页（测试版功能）：生成四种实况样本并导出设备/媒体库信息 -->
+        <activity
+            android:name=".LiveDiagActivity"
+            android:exported="false"
+            android:label="实况诊断"
             android:theme="@style/Theme.Ytdlp" />
     </application>
 

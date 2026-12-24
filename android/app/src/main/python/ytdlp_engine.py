@@ -539,20 +539,56 @@ def _resolve_short_once(url: str) -> str:
         conn.close()
 
 
-def douyin_video_id(url: str) -> str:
-    """从抖音分享链接里取出作品 ID。
-
-    两种形态都要支持：
-      - 长链 https://www.douyin.com/video/7689396203758521646 → 直接正则
-      - 短链 https://v.douyin.com/XiRYwhL6CnQ/                → 看 302 的 Location
-    """
-    text = url or ""
-    m = (
-        re.search(r"/(?:video|note)/(\d{10,25})", text)
-        or re.search(r"modal_id=(\d{10,25})", text)
-    )
+def _douyin_kind_id(text: str) -> tuple[str, str]:
+    """从一段抖音 URL 里解析出「作品类型 + 作品编号」。"""
+    m = re.search(r"/(video|note|slides)/(\d{10,25})", text or "")
     if m:
-        return m.group(1)
+        return m.group(1), m.group(2)
+    m = re.search(r"modal_id=(\d{10,25})", text or "")
+    if m:
+        return "video", m.group(1)
+    return "", ""
+
+
+def _douyin_music_id_in(text: str) -> str:
+    for pattern in (
+        r"/music/(\d{10,25})",
+        r"/sound/(\d{10,25})",
+        r"[?&]music_id=(\d{10,25})",
+        r"[?&]musicId=(\d{10,25})",
+    ):
+        m = re.search(pattern, text or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def douyin_link_info(url: str) -> dict:
+    """一次解析出抖音链接的作品编号、类型、音频编号与最终地址。
+
+    之前 `_parse_douyin` 先调 `douyin_video_id`、随后 `_parse_douyin_via_api`
+    又调了一次 —— 每条短链都被展开了两遍，白花 0.5~0.7 秒。现在只展开一次，
+    后续所有判断都复用这份结果。
+
+    `kind` 取值：video / note / slides / music，取不到时为空串。
+    """
+    text = (url or "").strip()
+    kind, vid = _douyin_kind_id(text)
+    if vid:
+        return {
+            "work_id": vid,
+            "kind": kind,
+            "music_id": "",
+            "final_url": text,
+        }
+    music_id = _douyin_music_id_in(text)
+    if music_id:
+        return {
+            "work_id": "",
+            "kind": "music",
+            "music_id": music_id,
+            "final_url": text,
+        }
 
     if "v.douyin.com" in text or "iesdouyin.com" in text:
         # 先走「只读第一跳」的快路（省 1~2 个 TLS 往返）
@@ -560,9 +596,15 @@ def douyin_video_id(url: str) -> str:
             location = _resolve_short_once(text)
         except Exception:  # noqa: BLE001
             location = ""
-        m = re.search(r"/(?:video|note)/(\d{10,25})", location or "")
-        if m:
-            return m.group(1)
+        kind, vid = _douyin_kind_id(location or "")
+        music_id = _douyin_music_id_in(location or "")
+        if vid or music_id:
+            return {
+                "work_id": vid,
+                "kind": kind or ("music" if music_id else ""),
+                "music_id": music_id,
+                "final_url": location,
+            }
 
         # 快路拿不到（首跳无 Location / 格式变了）再退回自动跟随，宁可慢也不能错
         try:
@@ -571,53 +613,124 @@ def douyin_video_id(url: str) -> str:
                 final = resp.geturl()
         except Exception as exc:  # noqa: BLE001
             print(f"[douyin] 展开短链失败：{exc}")
-            return ""
-        m = re.search(r"/(?:video|note)/(\d{10,25})", final or "")
-        if m:
-            return m.group(1)
-    return ""
+            final = ""
+        kind, vid = _douyin_kind_id(final or "")
+        music_id = _douyin_music_id_in(final or "")
+        return {
+            "work_id": vid,
+            "kind": kind or ("music" if music_id else ""),
+            "music_id": music_id,
+            "final_url": final,
+        }
+    return {"work_id": "", "kind": "", "music_id": "", "final_url": text}
+
+
+def douyin_video_id(url: str) -> str:
+    """从抖音分享链接里取出作品 ID（兼容旧调用点）。"""
+    return douyin_link_info(url).get("work_id") or ""
 
 
 def douyin_music_id(url: str) -> str:
-    """从抖音**音频页**链接里取出 music_id。
+    """从抖音**音频页**链接里取出 music_id（兼容旧调用点）。"""
+    return douyin_link_info(url).get("music_id") or ""
 
-    用户操作：作品右下角点音频 → 音频页右上角「分享 → 复制链接」。
-    复制出来的通常是：
-      https://www.douyin.com/music/7438969808038791962
-      https://v.douyin.com/xxxx/（短链，跳转后同样是 /music/<id>）
-    也可能带 music_id / musicId 查询参数，这里一并兼容。
-    """
-    text = url or ""
-    for pattern in (
-        r"/music/(\d{10,25})",
-        r"/sound/(\d{10,25})",
-        r"[?&]music_id=(\d{10,25})",
-        r"[?&]musicId=(\d{10,25})",
-    ):
-        m = re.search(pattern, text)
-        if m:
-            return m.group(1)
 
-    if "v.douyin.com" in text or "iesdouyin.com" in text:
-        try:
-            location = _resolve_short_once(text)
-        except Exception:  # noqa: BLE001
-            location = ""
-        for pattern in (r"/music/(\d{10,25})", r"[?&]music_?[iI]d=(\d{10,25})"):
-            m = re.search(pattern, location or "")
-            if m:
-                return m.group(1)
-        try:
-            req = urllib.request.Request(text, headers={"User-Agent": _BROWSER_UA})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                final = resp.geturl()
-        except Exception:  # noqa: BLE001
-            return ""
-        for pattern in (r"/music/(\d{10,25})", r"[?&]music_?[iI]d=(\d{10,25})"):
-            m = re.search(pattern, final or "")
-            if m:
-                return m.group(1)
+# 抖音分享页里 filter_reason 的人话映射。私密 / 删除 / 封禁 / 审核中这类作品
+# 公开接口拿不到数据，继续走 WebView 也只会看到同一句提示，纯属白等。
+_DOUYIN_FILTER_REASON_TEXT = {
+    "status_self_see": "仅作者自己可见（私密作品），或已被删除 / 权限受限",
+    "status_deleted": "作品已被删除",
+    "status_banned": "作品已被封禁 / 下架",
+    "status_friend_see": "作品仅好友可见",
+    "status_reviewing": "作品正在审核中，暂时无法公开访问",
+    "status_audit_failed": "作品未通过审核，无法公开访问",
+}
+
+# 分享页用 iPhone UA 才会留在 iesdouyin 的 SSR 页里直接带出 filter_list；
+# 桌面 UA 会被跳到 douyin.com 的 JS 壳页。
+_IPHONE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+
+class _DouyinBlocked(Exception):
+    """作品处于私密 / 删除 / 封禁 / 限流等不可公开访问状态，直接返回，不再降级 WebView。"""
+
+
+def _unescape_page_text(raw: str) -> str:
+    """把页面 JSON 字符串里的 \\uXXXX / \\/ 转义还原成人话。"""
+    try:
+        return json.loads('"' + (raw or "") + '"')
+    except Exception:  # noqa: BLE001
+        return raw or ""
+
+
+def _douyin_block_message(reason: str, notice: str = "", detail: str = "") -> str:
+    reason = (reason or "").strip()
+    notice = _unescape_page_text(notice).strip()
+    detail = _unescape_page_text(detail).strip()
+    label = _DOUYIN_FILTER_REASON_TEXT.get(reason, "")
+    if not label:
+        label = notice or detail or "作品当前无法公开访问"
+    msg = f"这条抖音作品无法解析：{label}。"
+    if detail and detail not in label:
+        msg += f"\n平台提示：{detail}"
+    return msg
+
+
+def _douyin_target_block_message(target: dict) -> str:
+    """目标作品出现在 feed 里，但 status 字段直接标了不可访问。"""
+    status = target.get("status") if isinstance(target, dict) else None
+    if not isinstance(status, dict):
+        return ""
+    checks = (
+        ("is_delete", "作品已被删除"),
+        ("is_prohibited", "作品已被封禁 / 下架"),
+        ("is_private", "仅作者自己可见（私密作品）"),
+        ("is_withdrawal", "作品已下架 / 撤回"),
+    )
+    for key, label in checks:
+        if status.get(key):
+            return f"这条抖音作品无法解析：{label}。"
     return ""
+
+
+def _douyin_share_block_message(vid: str) -> str:
+    """feed 里没拿到目标作品时，快速看一眼分享页的 filter_list 判断是否私密 / 封禁。
+
+    只查一次 iesdouyin 分享页（实测约 0.3 秒）。确认被过滤时直接返回可读原因，
+    不再走几秒钟的 WebView；页面正常或没给明确过滤原因时返回空串，仍按原逻辑转
+    WebView（例如 slides 动效信息缺失那种情况）。
+    """
+    if not vid:
+        return ""
+    try:
+        req = urllib.request.Request(
+            f"https://www.iesdouyin.com/share/video/{vid}/",
+            headers={"User-Agent": _IPHONE_UA},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+    m = re.search(r'"filter_reason"\s*:\s*"((?:[^"\\]|\\.)*)"', html)
+    reason = _unescape_page_text(m.group(1)) if m else ""
+    if not reason:
+        m2 = re.search(r'class="special-case-wrap\s+(status_[a-z_]+)"', html)
+        reason = m2.group(1) if m2 else ""
+    if not reason:
+        return ""
+    notice_m = re.search(r'"notice"\s*:\s*"((?:[^"\\]|\\.)*)"', html)
+    detail_m = re.search(r'"detail_msg"\s*:\s*"((?:[^"\\]|\\.)*)"', html)
+    notice = notice_m.group(1) if notice_m else ""
+    detail = detail_m.group(1) if detail_m else ""
+    if not detail:
+        sub_m = re.search(r'class="special-font-subtitle"[^>]*>([^<]+)<', html)
+        detail = sub_m.group(1) if sub_m else ""
+    print(f"[douyin] 分享页检测到受限状态：{reason}")
+    return _douyin_block_message(reason, notice, detail)
 
 
 def _tier_label(height: int, vcodec: str, filesize: int | None, note: str = "") -> str:
@@ -1440,6 +1553,22 @@ class Store:
             )
             self.conn.commit()
 
+    def update_bgm(self, vid: str, bgm: dict) -> None:
+        """只回填 BGM 的四个字段，不动解析结果里的其它列。"""
+        with self._write_lock:
+            self.conn.execute(
+                "UPDATE history SET bgm_url = ?, bgm_title = ?, "
+                "bgm_author = ?, bgm_ext = ? WHERE id = ?",
+                (
+                    bgm.get("bgm_url") or "",
+                    bgm.get("bgm_title") or "",
+                    bgm.get("bgm_author") or "",
+                    bgm.get("bgm_ext") or "",
+                    vid,
+                ),
+            )
+            self.conn.commit()
+
     def all(self) -> list[dict]:
         rows = self.conn.execute(
             "SELECT * FROM history ORDER BY resolved_at DESC"
@@ -2134,6 +2263,8 @@ class Engine:
         # 直链下载的速率采样点（近几秒的 (时间, 已下字节)），见 _direct_report
         self._rate_lock = threading.Lock()
         self._rate_marks: list = []
+        # 解析时已经拿到的抖音作品对象：留给后台 BGM 补查用，避免再请求一遍 feed。
+        self._bgm_targets: dict[str, dict] = {}
         self._user = self._load_user()
 
         # 这三个路径只有安卓侧知道（应用原生库目录 + 系统下载目录），
@@ -2486,6 +2617,57 @@ class Engine:
         if not info:
             return {"ok": False, "error": "解析失败：没有拿到视频信息"}
 
+        # X 的 yt-dlp 兜底链路：推文动图（GIF）返回的其实是 tweet_video 的无声 mp4，
+        # yt-dlp 不会标成 gif。以前直接按视频入库，导致部分动图被解析成视频、预览
+        # 只剩封面、下载成视频。这里按 URL 路径把它识别回 gif，走原有转 GIF 下载链路。
+        if platform == "X":
+            cands = [info.get("url")]
+            for f in (info.get("formats") or []):
+                if isinstance(f, dict) and f.get("url"):
+                    cands.append(f.get("url"))
+            gif_url = next(
+                (str(c) for c in cands if c and "/tweet_video/" in str(c).lower()), ""
+            )
+            if gif_url:
+                picked = next(
+                    (f for f in (info.get("formats") or [])
+                     if isinstance(f, dict) and f.get("url") == gif_url), {}
+                )
+                gid = str(info.get("id") or "")
+                gtitle = info.get("title") or (f"推文 {gid}" if gid else "X 动图")
+                gthumb = info.get("thumbnail") or ""
+                gw = int(picked.get("width") or info.get("width") or 0)
+                gh = int(picked.get("height") or info.get("height") or 0)
+                media = [{
+                    "kind": "gif", "url": gif_url, "thumb": gthumb,
+                    "width": gw, "height": gh,
+                }]
+                rec = {
+                    "id": gid or url,
+                    "platform": "X",
+                    "title": gtitle,
+                    "description": _norm_description(info.get("description"), gtitle),
+                    "uploader": info.get("uploader") or info.get("channel") or "",
+                    "uploader_id": info.get("uploader_id") or "",
+                    "duration": None,
+                    "thumbnail": gthumb,
+                    "source_url": url,
+                    "resolved_url": "",
+                    "download_url": "",
+                    "resolved_at": int(time.time()),
+                    "play_kind": "none",
+                    "content_type": "gif",
+                    "media_json": json.dumps(media, ensure_ascii=False),
+                }
+                self.store.upsert(rec)
+                print(f"[x] yt-dlp 兜底识别为动图：{gif_url[:100]}")
+                return {
+                    "ok": True,
+                    **rec,
+                    "quality": "动图",
+                    "filesize": "",
+                }
+
         rec = self._to_record(info, url)
         if not rec["id"]:
             return {"ok": False, "error": "未获取到视频 ID，解析结果不完整"}
@@ -2529,12 +2711,20 @@ class Engine:
         # 音频页链接（/music/<id>）走音乐详情接口，不当作作品解析。
         # 必须先确认它不是作品链接：部分作品分享 URL 也会带 music_id 查询参数，
         # 那种情况仍应按作品解析，不能被误判成音频。
-        if not douyin_video_id(url):
-            music_id = douyin_music_id(url)
+        t0 = time.perf_counter()
+        info = douyin_link_info(url)
+        resolve_s = time.perf_counter() - t0
+        if not info.get("work_id"):
+            music_id = info.get("music_id") or ""
             if music_id:
                 return self._parse_douyin_music(url, music_id)
         try:
-            return self._parse_douyin_via_api(url)
+            return self._parse_douyin_via_api(url, info, resolve_s)
+        except _DouyinBlocked as exc:
+            # 私密 / 删除 / 封禁 / 限流等不可公开访问：原因已经明确，直接返回，
+            # 不再走 WebView 多等几秒
+            print(f"[douyin] 作品不可公开访问，直接返回：{exc}")
+            return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
             api_err = f"{type(exc).__name__}: {exc}"
             print(f"[douyin] 接口方案失败，降级到浏览器模式：{api_err}")
@@ -2621,15 +2811,19 @@ class Engine:
             "via": "music",
         }
 
-    def _parse_douyin_via_api(self, url: str) -> dict:
+    def _parse_douyin_via_api(self, url: str, info: dict | None = None,
+                              resolve_s: float = 0.0) -> dict:
         """直接调抖音公开接口取作品数据。
 
         全程纯 HTTP，不需要 WebView、不需要登录、不需要签名。
         失败时抛异常，由调用方决定是否降级到浏览器模式。
         """
-        vid = douyin_video_id(url)
+        info = info or douyin_link_info(url)
+        vid = info.get("work_id") or ""
+        kind = info.get("kind") or ""
         if not vid:
             raise RuntimeError("没能从链接里识别出作品编号")
+        t_api = time.perf_counter()
 
         # 两个 aid 并发请求，谁先带回目标就用谁。
         #
@@ -2656,6 +2850,15 @@ class Engine:
                 (x for x in batch if str(x.get("aweme_id") or "") == vid),
                 None,
             )
+            # 部分受限作品会在响应里直接带 filter_infos（多数时候是 null，
+            # 这时靠下面的分享页探测兜底）
+            for key in ("filter_infos", "filter_list"):
+                infos = body.get(key)
+                if isinstance(infos, list):
+                    for fi in infos:
+                        if isinstance(fi, dict) and fi.get("filter_reason") \
+                                and str(fi.get("aweme_id") or vid) == vid:
+                            found["filter"] = fi
             if not batch:
                 return
             if len(batch) > len(found.get("items") or []):
@@ -2669,6 +2872,25 @@ class Engine:
         ]
         for w in workers:
             w.start()
+
+        # 与 feed 并发探测分享页的过滤状态：私密 / 删除 / 封禁 / 限流作品在
+        # 分享页里约 0.3 秒就能看到 filter_reason，而 feed 照常只返回推荐流、
+        # 要等 2 秒左右。探测到就直接返回，不必等 feed 跑完，更不用进 WebView。
+        block_probe: dict = {}
+        probe_done = threading.Event()
+
+        def _probe_block() -> None:
+            try:
+                msg = _douyin_share_block_message(vid)
+                if msg:
+                    block_probe["msg"] = msg
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                probe_done.set()
+
+        threading.Thread(target=_probe_block, daemon=True).start()
+
         # 谁先带回目标就用谁，**立刻返回**。
         #
         # 不能写成 `for w in workers: w.join()`：那是等**最慢**的那个，
@@ -2678,11 +2900,17 @@ class Engine:
         while True:
             if found.get("target") is not None:
                 break
+            if block_probe.get("msg") and found.get("target") is None:
+                raise _DouyinBlocked(block_probe["msg"])
             if not any(w.is_alive() for w in workers):
                 break
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
+
+        feed_s = time.perf_counter() - t_api
+        print(f"[perf] douyin kind={kind or '?'} "
+              f"resolve={resolve_s * 1000:.0f}ms feed={feed_s * 1000:.0f}ms")
 
         # 这个接口是「推荐流」性质的：它以 aweme_id 作为种子拉一条 feed，
         # 种子作品可服务时会被原样带回（实测排在返回列表第一位），其余是推荐作品。
@@ -2698,6 +2926,21 @@ class Engine:
         target = found.get("target")
         items: list[dict] = found.get("items") or []
 
+        # 目标作品不在 feed 里：先看响应自带 / 分享页快速探测，确认是私密、删除、
+        # 封禁、限流这类不可公开访问状态时立即返回原因，不再白等 WebView。
+        if target is None:
+            flt = found.get("filter")
+            if isinstance(flt, dict):
+                raise _DouyinBlocked(_douyin_block_message(
+                    str(flt.get("filter_reason") or ""),
+                    str(flt.get("notice") or ""),
+                    str(flt.get("detail_msg") or ""),
+                ))
+            if not probe_done.is_set():
+                probe_done.wait(timeout=1.5)
+            if block_probe.get("msg"):
+                raise _DouyinBlocked(block_probe["msg"])
+
         if not items:
             raise RuntimeError("接口没有返回作品数据（可能作品已删除或设为私享）")
         if target is None:
@@ -2705,6 +2948,10 @@ class Engine:
                 f"接口返回的 {len(items)} 条里没有这条作品"
                 f"（图文/图集类内容，或该视频公开状态取不到），转浏览器模式"
             )
+
+        target_blocked = _douyin_target_block_message(target)
+        if target_blocked:
+            raise _DouyinBlocked(target_blocked)
 
         # 图文 / 图集 / 实况图：接口现在会把这些也带回来（2026-10 起），
         # 但它们的 `video` 只是一个 BGM 占位（duration=0，地址是音频），
@@ -2724,13 +2971,15 @@ class Engine:
                 })
             if media:
                 # 接口只对**部分**实况内容给出每张图的动效地址（images[i].video）。
-                # 拿不到动效时，接口数据无法区分「普通图集」和「实况图合集」——
-                # 两者都没有 video、没有 is_live_photo 标记（实测合集
-                # mJsVdcGbhIo：4 张图全是 clip_type=2、is_live_photo 缺失）。
-                # 只有页面 SSR 数据里才有 playAddr，所以这种情况一律回退浏览器模式。
-                if not any(m["live"] for m in media):
+                # `/share/note/` 实况图的每张图都有 video（实测 dpFvqAD9C44、
+                # whaABhbpYLA）；没有 video 的就是普通图集（实测 amt9Ae7lvGk），
+                # 可以直接用 feed 数据返回，不必再进 WebView 干等。
+                # `/share/slides/` 例外：它的页面只是 JS 壳、接口也可能缺失动效
+                # 信息（实测 mJsVdcGbhIo），仍交给浏览器模式去读取。
+                has_live = any(m["live"] for m in media)
+                if not has_live and kind == "slides":
                     raise RuntimeError("接口返回的图片没有动效信息，转浏览器模式确认是否实况图")
-                ctype = "live"
+                ctype = "live" if has_live else "images"
                 author = target.get("author") or {}
                 rec = {
                     "id": str(target.get("aweme_id") or vid),
@@ -2754,9 +3003,11 @@ class Engine:
                     # 长文案（超过标题上限）保留，标题被截断的部分还能在正文里读到
                     "description": _norm_description(
                         target.get("desc"), target.get("desc") or ""),
-                    # BGM：图文/图集也有配乐，允许单独下载
-                    **_douyin_bgm(target, enrich=True),
+                    # BGM：图文/图集也有配乐，允许单独下载。
+                    # enrich=False：真实歌名交给后台补查，不阻塞解析结果返回。
+                    **_douyin_bgm(target, enrich=False),
                 }
+                self._remember_bgm_target(rec["id"], target)
                 self.store.upsert(rec)
                 quality = (f"实况图 · 共 {len(media)} 张" if ctype == "live"
                            else f"图文 · 共 {len(media)} 张")
@@ -2812,8 +3063,10 @@ class Engine:
             "description": _norm_description(
                 target.get("desc"), target.get("desc") or ""),
             # BGM：原声直链。下载入口在解析结果卡片上，独立于视频档位。
-            **_douyin_bgm(target, enrich=True),
+            # enrich=False：真实歌名交给后台补查，不阻塞解析结果返回。
+            **_douyin_bgm(target, enrich=False),
         }
+        self._remember_bgm_target(rec["id"], target)
         self.store.upsert(rec)
         return {
             "ok": True,
@@ -2821,6 +3074,38 @@ class Engine:
             "quality": quality,
             "filesize": "",
         }
+
+    def _remember_bgm_target(self, vid: str, target: dict) -> None:
+        if not vid or not isinstance(target, dict):
+            return
+        # 只留最近几条，避免长期运行时把整份 feed 响应都攒在内存里。
+        if len(self._bgm_targets) >= 16:
+            self._bgm_targets.pop(next(iter(self._bgm_targets)), None)
+        self._bgm_targets[vid] = target
+
+    def enrich_bgm(self, vid: str) -> dict:
+        """后台补查抖音 BGM 的真实歌曲名并回填历史库。
+
+        解析结果先用 feed 里已有的原声信息立即返回；界面展示后再调这里，
+        music/detail 慢或失败都不会拖慢解析。
+        """
+        vid = (vid or "").strip()
+        if not vid:
+            return {"ok": False, "error": "缺少作品编号"}
+        target = self._bgm_targets.pop(vid, None)
+        if not target:
+            target = _douyin_feed_target(vid)
+        if not target:
+            return {"ok": False, "error": "没能取到作品数据"}
+        try:
+            bgm = _douyin_bgm(target, enrich=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[douyin] 补查 BGM 失败：{exc}")
+            return {"ok": False, "error": f"BGM 补查失败：{exc}"}
+        if not bgm:
+            return {"ok": False, "error": "没有可用的 BGM"}
+        self.store.update_bgm(vid, bgm)
+        return {"ok": True, **bgm}
 
     def _parse_kuaishou(self, url: str) -> dict:
         """快手：移动版分享页的 SSR 数据，纯 HTTP，不需要登录。
@@ -3264,15 +3549,19 @@ class Engine:
         注意这条链路现在是 X 的**首选**（不是兜底）：它一次能把整条推文里的
         所有媒体都拿到，而 yt-dlp 只能拿到其中一个视频。见 parse_url 里的说明。
         """
+        t0 = time.perf_counter()
         try:
             from x_fallback import XFallbackError, XNoMediaError, resolve
 
             data = resolve(url)
+            print(f"[perf] x fxtwitter={time.perf_counter() - t0:.2f}s")
         except XNoMediaError as exc:
             # 「这条推文本就没有媒体」是定论：换 yt-dlp、补 Cookie 都不会有用。
             # 标成 fatal，让 parse_url 别再往下试、也别提示去查 Cookie。
+            print(f"[perf] x fxtwitter-nomedia={time.perf_counter() - t0:.2f}s")
             return {"ok": False, "fatal": True, "error": f"X 解析失败：{exc}"}
         except XFallbackError as exc:
+            print(f"[perf] x fxtwitter-fail={time.perf_counter() - t0:.2f}s fatal={getattr(exc, 'fatal', False)}")
             # ytdlp_err 为空表示本来就是首选链路，没有"主方案的错误"可拼
             base = f"X 解析失败：{exc}"
             if ytdlp_err:
@@ -3280,6 +3569,10 @@ class Engine:
                          # 走这儿说明两条链路都失败，补上 Cookie 提示 —— 否则那句翻译
                          # 会把「缺 Cookie」说成「这条推文里没有视频」，用户会查错方向
                          + self._cookie_hint(url, ytdlp_err))
+            # 已删除 / 私密 / 受保护 / 不存在：换 yt-dlp 也没有结果，直接返回，
+            # 省掉一次注定失败的兜底请求（用户实测会多等 1 秒左右）。
+            if getattr(exc, "fatal", False):
+                return {"ok": False, "fatal": True, "error": base}
             return {"ok": False, "error": base}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"X 解析异常：{type(exc).__name__}: {exc}"}
@@ -3376,7 +3669,7 @@ class Engine:
         # 界面只有知道「这条状态属于哪个作品」，才不会把上一次的产物
         # 拿去播当前这条解析结果。update 是合并写入，所以只在这里给一次。
         self.dl_state.update(type="starting", active=True, percent=None,
-                             path="", message="", url=url, index=index)
+                             path="", message="", url=url, index=index, files=[])
         threading.Thread(target=self._download_worker,
                          args=(url, index, spec_dict), daemon=True).start()
         return {"ok": True}
@@ -3516,7 +3809,7 @@ class Engine:
                     downloaded=0, total=0, speed=0, eta=None,
                     # 清掉上一条视频任务的 URL：否则结果卡片会误以为
                     # 「刚下载的就是这条视频」，把 BGM 的 mp3 当成本地产物去播。
-                    url="",
+                    url="", files=[],
                 )
                 req = urllib.request.Request(bgm, headers=headers)
                 with urllib.request.urlopen(req, timeout=30) as resp:
@@ -3537,7 +3830,7 @@ class Engine:
                             )
                 self.dl_state.update(
                     type="done", active=False, path=dst, message="",
-                    percent=100.0, url="",
+                    percent=100.0, url="", files=[dst],
                 )
             except Exception as exc:  # noqa: BLE001
                 self.dl_state.update(
@@ -3900,6 +4193,10 @@ class Engine:
 
         total = len(items)
         done = 0
+        # 本次任务真正写进磁盘的文件。界面只该把这些交给媒体扫描器 ——
+        # 目录里以前保存过的文件不能重新扫、更不能再次追加实况尾段，
+        # 否则相册会把旧图当成本次的新图（还会改写它们的修改时间）。
+        written: list[str] = []
         # Referer 按平台给：抖音的图片 CDN 会校验它，不带会被拒；微博的
         # `*.sinaimg.cn` 反过来 —— 带**别人的** Referer 会被判成盗链直接 403
         # （实测：只带 UA 请求返回 `HTTP Error 403: Forbidden`），必须带微博自己的。
@@ -3943,6 +4240,7 @@ class Engine:
                     continue
                 # GIF 也是图片：开关打开时同样改写 MD5（实测尾部追加不影响解码）
                 self._auto_rewrite_md5(produced)
+                written.append(produced)
                 done += 1
                 self.dl_state.update(
                     type="progress", active=True,
@@ -3996,6 +4294,8 @@ class Engine:
                     os.replace(dst, fixed)
                     produced = fixed
 
+            written.append(produced)
+
             live = (item or {}).get("live") or ""
             if live:
                 live_dst = os.path.join(folder, f"{stem}{i:02d}{suffix}{tag}.mp4")
@@ -4013,8 +4313,13 @@ class Engine:
                         with open(live_dst, "wb") as f:
                             shutil.copyfileobj(resp, f)
                     self._auto_rewrite_md5(live_dst)
+                    written.append(live_dst)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[douyin] 第 {i} 张的实况视频下载失败：{exc}")
+                    try:
+                        os.remove(live_dst)
+                    except OSError:
+                        pass
 
             # 图片与实况视频都算「下载下来的文件」，开关打开时一并改写。
             # 改写只动元数据/尾部字节，文件名不变，图片与视频仍然同名配对。
@@ -4036,7 +4341,7 @@ class Engine:
         # 产物是一个目录：历史页据此提供「打开本地文件所在位置」
         self.store.set_local_path(url, folder)
         self.dl_state.update(type="done", active=False, path=folder,
-                             message="", percent=100.0)
+                             message="", percent=100.0, files=written)
 
     def _convert_gif(self, src: str, dst: str) -> bool:
         """把 X 的无声 MP4 转成真正的 GIF。
@@ -4518,7 +4823,8 @@ class Engine:
         # 库里存「最终那个文件」的 MD5：改过就存改后的，没改或改失败就是原值
         self.store.set_file_md5(path, after or before)
         self.dl_state.update(type="done", active=False, path=path, message="",
-                             percent=100.0, md5=before, md5_after=after)
+                             percent=100.0, md5=before, md5_after=after,
+                             files=[path])
 
     def list_downloads(self) -> list[dict]:
         """已下载、且文件还躺在原地的**文件**记录 —— MD5 页的数据源。
@@ -4807,6 +5113,11 @@ def extract_cover(video: str, dst: str, at_sec: float = 0.0) -> str:
 
 def parse_url(url: str) -> str:
     return json.dumps(_get().parse_url(url), ensure_ascii=False)
+
+
+def enrich_bgm(vid: str) -> str:
+    """解析结果返回后，后台补查抖音 BGM 的真实歌名。"""
+    return json.dumps(_get().enrich_bgm(vid), ensure_ascii=False)
 
 
 def start_download(url: str, index: int = 0, spec: str = "") -> str:

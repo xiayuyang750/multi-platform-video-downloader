@@ -11,6 +11,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -145,6 +146,39 @@ fun PrimaryButton(
         ),
     ) {
         Text(text, fontSize = Font.body, fontWeight = FontWeight.Medium)
+    }
+}
+
+/**
+ * 次要操作按钮：浅蓝底 + 品牌蓝文字，紧凑胶囊、无描边。
+ *
+ * 用来替代「白底描边」的次要操作（粘贴 / 下载第 N 张 / 复制链接 / 下载 BGM / 打开原视频），
+ * 让全页只保留「实心蓝 = 主操作」「浅蓝 = 次操作」「灰字 = 辅助」三级层次。
+ */
+@Composable
+fun TonalButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val scale = pressedScale(interaction)
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = interaction,
+        modifier = modifier
+            .defaultMinSize(minHeight = 36.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale },
+        shape = RoundedCornerShape(999.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = tone.accentSoft,
+            contentColor = tone.accent,
+        ),
+    ) {
+        Text(text, fontSize = Font.meta, fontWeight = FontWeight.Medium)
     }
 }
 

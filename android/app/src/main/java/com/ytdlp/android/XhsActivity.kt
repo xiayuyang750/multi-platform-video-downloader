@@ -60,11 +60,24 @@ class XhsActivity : Activity() {
 
     private var web: WebView? = null
     private var hintBar: LinearLayout? = null
+    private var hintTitle: TextView? = null
+    private var hintSubtitle: TextView? = null
     private var shareUrl = ""
 
     /** 是否已经切到「让用户登录」的可见模式。 */
     @Volatile
     private var loginMode = false
+
+    /**
+     * 这次露出登录窗口是不是因为「登录态可能失效」（页面 404/风控页，但
+     * user.loggedIn 仍为 true）。这种模式需要用户确认已重新登录，不能凭
+     * loggedIn=true 自动继续，否则会立刻重载回同一个 404 页面。
+     */
+    @Volatile
+    private var staleLoginMode = false
+
+    /** 已经因为疑似登录失效露过一次窗口；重新登录后再失败就按「无法访问」返回，避免死循环。 */
+    private var staleLoginHandled = false
 
     /** 已重试取数的次数：页面加载完到数据就绪之间可能有个空档。 */
     private var extractAttempts = 0
@@ -169,13 +182,13 @@ class XhsActivity : Activity() {
                 text = "请先登录小红书"
                 textSize = 16f
                 gravity = Gravity.CENTER
-            })
+            }.also { hintTitle = it })
             addView(TextView(this@XhsActivity).apply {
                 text = "登录完成后会自动继续解析这条笔记，之后不必再登录"
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setPadding(0, 8, 0, 4)
-            })
+            }.also { hintSubtitle = it })
             // 代价必须当场说清：小红书限制同时登录的设备数，在这里登录会把用户
             // 电脑网页端的会话挤下线（实测：PC 端提示「电脑设备登录超限」）。
             addView(TextView(this@XhsActivity).apply {
@@ -185,9 +198,19 @@ class XhsActivity : Activity() {
                 gravity = Gravity.CENTER
                 setPadding(0, 0, 0, 8)
             })
-            addView(Button(this@XhsActivity).apply {
-                text = "取消"
-                setOnClickListener { deliver(null, "已取消：小红书需要先登录才能解析。") }
+            // 重新登录 / 登录后手动确认继续：登录态过期时 loggedIn 可能仍是 true，
+            // 自动判断不可靠，给用户一个明确的「继续解析」按钮。
+            addView(LinearLayout(this@XhsActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                addView(Button(this@XhsActivity).apply {
+                    text = "已登录，继续解析"
+                    setOnClickListener { resumeAfterLogin() }
+                })
+                addView(Button(this@XhsActivity).apply {
+                    text = "取消"
+                    setOnClickListener { deliver(null, "已取消：小红书需要先登录才能解析。") }
+                })
             }, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -257,8 +280,9 @@ class XhsActivity : Activity() {
         deliver(
             null,
             "${TIMEOUT_MS / 1000} 秒内没能取到这条笔记的数据。常见原因：\n" +
-                "① 笔记已被删除，或被作者设为「仅自己可见」—— 这种情况谁都解析不了；\n" +
-                "② 网络较慢，页面这次没正常加载 —— 重试一次通常就好。",
+                "① 小红书登录状态已失效 —— 重新进入解析，在弹出的登录窗口里重新登录一次；\n" +
+                "② 笔记已被删除，或被作者设为「仅自己可见」；\n" +
+                "③ 网络较慢，页面这次没正常加载 —— 重试一次通常就好。",
         )
     }
 
@@ -288,43 +312,103 @@ class XhsActivity : Activity() {
                     XhsDetail.None -> Unit
                 }
             }
-            // 数据还没到：如果是「没登录」就露窗口让用户登录，否则稍后重试
-            if (!loggedIn(result)) enterLoginMode()
-            if (extractAttempts < MAX_EXTRACT_ATTEMPTS) {
-                extractAttempts++
-                // 固定 800ms 一轮，**不要**乘次数：原来按 800ms×n 递增，
-                // 6 轮下来要 16.8 秒（800+1600+…+4800），比页面 hydration
-                // 实际需要的久得多，用户就是在干等。
-                w.postDelayed({ extract() }, 800L)
-            } else if (loginMode && reloads < MAX_RELOADS) {
-                // 登录完了但页面停在首页/其它页：把分享链接再打开一次，
-                // 否则用户登录后一直等不到结果（实测反馈过这个担心）。
-                reloads++
-                extractAttempts = 0
-                w.postDelayed({
-                    if (!delivered) w.loadUrl(shareUrl)
-                }, 1500L)
-            } else if (!loginMode) {
-                // 页面已渲染、也不需要登录、重试也取不到 —— 结论已经明确，
-                // 没必要再空等到 20 秒超时。此时仍在 loginMode 里说明还没登录，
-                // 那种情况继续等用户操作即可，不能提前判失败。
+            val info = pageInfo(result)
+            // 分享链接的 xsec_token 过期：小红书网页端直接回 error_code=300031
+            // 「当前笔记暂时无法浏览」，这类页面没有可用的登录/重试路径，直接提示
+            // 用户重新分享，别误当成登录失效或已删除。
+            if (isExpiredShareLink(info)) {
                 deliver(
                     null,
-                    "这条笔记已被删除，或已被作者设为私密。",
+                    "这条小红书分享链接已过期，网页端无法访问（客户端仍可打开）。\n" +
+                        "请重新分享并复制新链接后再试。",
                 )
+                return@evaluateJavascript
             }
+            val blockedPage = isBlockedPage(info)
+            if (!loginMode) {
+                // 404 / 风控页但 loggedIn 仍为 true：最常见是登录态已失效（cookie 还在、
+                // 服务端不认），旧逻辑重试几轮后误报「笔记已删除或私密」。这里改为露出
+                // 登录窗口让用户重新登录。
+                if (blockedPage && info.loggedIn && !staleLoginHandled) {
+                    staleLoginHandled = true
+                    enterLoginMode(stale = true)
+                    return@evaluateJavascript
+                }
+                if (!info.loggedIn) {
+                    enterLoginMode(stale = false)
+                    return@evaluateJavascript
+                }
+                if (extractAttempts < MAX_EXTRACT_ATTEMPTS) {
+                    extractAttempts++
+                    // 固定 800ms 一轮，**不要**乘次数：原来按 800ms×n 递增，
+                    // 6 轮下来要 16.8 秒（800+1600+…+4800），比页面 hydration
+                    // 实际需要的久得多，用户就是在干等。
+                    w.postDelayed({ extract() }, 800L)
+                } else {
+                    // 页面已渲染、登录态也正常，但就是没有目标笔记数据。可能是真的
+                    // 删除/私密，也可能是登录态半失效或风控；文案给出重新登录的出路，
+                    // 不再一口咬定「已删除」。
+                    deliver(
+                        null,
+                        "这条笔记无法访问：可能已被删除、设为私密，或小红书登录状态已失效。\n" +
+                            "可以重新解析一次，在弹出的登录窗口里重新登录小红书后再试。",
+                    )
+                }
+                return@evaluateJavascript
+            }
+
+            // 已露出登录窗口：普通登录完成后如果回到首页（loggedIn 为 true 且不是
+            // 登录/404 页），自动把分享链接再打开一次继续解析。
+            // 疑似登录失效模式不能凭 loggedIn=true 自动判断（旧 cookie 仍是 true），
+            // 必须由用户点「已登录，继续解析」。
+            if (!staleLoginMode && info.loggedIn && !blockedPage) {
+                resumeAfterLogin()
+                return@evaluateJavascript
+            }
+            // 登录过程中只轻量轮询，不计失败次数；超时由 timeoutTick 的 3 分钟宽限接管。
+            w.postDelayed({ extract() }, 1200L)
         }
     }
 
-    /** 未登录时把窗口露出来，用户在其中登录一次即可（之后长期有效）。 */
-    private fun enterLoginMode() {
+    /**
+     * 未登录时把窗口露出来，用户在其中登录一次即可（之后长期有效）。
+     *
+     * @param stale true 表示页面是 404/风控页但 loggedIn 仍为 true，疑似登录态过期：
+     *              此时先打开小红书首页让用户重新登录，并需要用户点「已登录，继续解析」确认。
+     */
+    private fun enterLoginMode(stale: Boolean = false) {
         if (loginMode || delivered) return
         loginMode = true
+        staleLoginMode = stale
         runOnUiThread {
+            if (stale) {
+                hintTitle?.text = "小红书登录状态可能已失效"
+                hintSubtitle?.text = "请重新登录小红书，然后点「已登录，继续解析」；" +
+                    "若笔记本身已删除/私密，重新登录也无法恢复"
+            } else {
+                hintTitle?.text = "请先登录小红书"
+                hintSubtitle?.text = "登录完成后会自动继续解析这条笔记，之后不必再登录"
+            }
             // 让用户看得见、点得到：把全透明的 WebView 显形，并露出提示条
             web?.alpha = 1f
             hintBar?.visibility = View.VISIBLE
             window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            if (stale) web?.loadUrl("https://www.xiaohongshu.com/explore")
+        }
+    }
+
+    /** 用户点「已登录，继续解析」：收起登录窗口并重新打开原分享链接。 */
+    private fun resumeAfterLogin() {
+        if (delivered) return
+        loginMode = false
+        staleLoginMode = false
+        staleLoginHandled = true
+        extractAttempts = 0
+        runOnUiThread {
+            hintBar?.visibility = View.GONE
+            web?.alpha = 0f
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            web?.loadUrl(shareUrl)
         }
     }
 
@@ -358,12 +442,41 @@ class XhsActivity : Activity() {
         }.getOrDefault("")
     }
 
-    /** 从同一份返回值里读 loggedIn（拿不到就按「未知」当成已登录，继续重试）。 */
-    private fun loggedIn(raw: String?): Boolean {
+    private data class PageInfo(
+        val loggedIn: Boolean,
+        val path: String,
+        val title: String,
+        val href: String = "",
+        val body: String = "",
+    )
+
+    /** 从 EXTRACT_JS 的返回值里读页面状态（拿不到时按「已登录、未知页面」继续重试）。 */
+    private fun pageInfo(raw: String?): PageInfo {
         val pulled = decodeJsString(raw)
-        if (pulled.isBlank()) return true
-        return runCatching { org.json.JSONObject(pulled).optBoolean("loggedIn", true) }
-            .getOrDefault(true)
+        if (pulled.isBlank()) return PageInfo(true, "", "")
+        val obj = runCatching { org.json.JSONObject(pulled) }.getOrNull()
+            ?: return PageInfo(true, "", "")
+        return PageInfo(
+            loggedIn = obj.optBoolean("loggedIn", true),
+            path = obj.optString("pathname", ""),
+            title = obj.optString("title", ""),
+            href = obj.optString("href", ""),
+            body = obj.optString("body", ""),
+        )
+    }
+
+    /** 小红书网页端拒绝过期分享链接的页面（error_code=300031）。 */
+    private fun isExpiredShareLink(info: PageInfo): Boolean {
+        return info.href.contains("error_code=300031") ||
+            info.title.contains("当前笔记暂时无法浏览") ||
+            info.body.contains("当前笔记暂时无法浏览")
+    }
+
+    /** 当前停在登录页、404 / 风控页（不是笔记页）。 */
+    private fun isBlockedPage(info: PageInfo): Boolean {
+        val p = info.path.lowercase()
+        return p.contains("/404") || p.contains("website-login") || p.contains("/login") ||
+            info.title.contains("页面不见了")
     }
 
     /** 判断一个请求是不是音/视频媒体（小红书的视频也走 xhscdn，且不带扩展名的情况少）。 */
@@ -436,7 +549,12 @@ class XhsActivity : Activity() {
                 var id = '__EXPECTED_ID__';
                 var e = (s && s.note && s.note.noteDetailMap) ? s.note.noteDetailMap[id] : null;
                 var n = e ? e.note : null;
-                if(!n) return JSON.stringify({note: null, loggedIn: loggedIn});
+                if(!n) return JSON.stringify({
+                  note: null, loggedIn: loggedIn,
+                  pathname: location.pathname, title: document.title,
+                  href: location.href,
+                  body: (document.body ? document.body.innerText.slice(0, 300) : '')
+                });
                 function pickImage(i){
                   return { urlDefault:i.urlDefault, urlPre:i.urlPre, url:i.url,
                            width:i.width, height:i.height, infoList:i.infoList,

@@ -41,11 +41,11 @@ android {
         applicationId = "com.ytdlp.android"
         minSdk = 26
         targetSdk = 36
-        // 1.0.8：文件名规则修复、历史记录复制、公众号图文实况图、X/小红书真实画质；
-        //        内置引擎 yt-dlp 升级到 2026.11.23 并锁定版本；
-        //        release 开启 R8 + 资源裁剪（APK 41.2MB -> 27.8MB）
-        versionCode = 9
-        versionName = "1.0.9"
+        // 2.2.1：品牌自适应实况图保存、实况合成手动选封面帧、实况诊断 v2、
+        //        抖音解析提速与受限作品快速返回、解析页紧凑化与 X/小红书修复。
+        //        启用新版本命名规则，versionCode 按 major*100 + minor*10 + patch 映射为 221。
+        versionCode = 221
+        versionName = "2.2.1"
 
         // 授权服务地址，见文件上方 licenseBaseUrl 的说明
         buildConfigField("String", "LICENSE_BASE_URL", "\"$licenseBaseUrl\"")

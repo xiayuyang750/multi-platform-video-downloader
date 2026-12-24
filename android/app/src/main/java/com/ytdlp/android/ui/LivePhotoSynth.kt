@@ -15,13 +15,13 @@ import java.io.RandomAccessFile
  *
  *  1. **同名配对**（[pair]）：磁盘上留两个文件（`x.jpg` + `x.mp4`），再由
  *     `AppViewModel.prepareLivePhotos` 往媒体库写厂商私有字段 `live_photo`，
- *     并在 JPEG 尾部追加 vivo 的私有段（[appendVivoTail]）。
- *     vivo / iQOO 实测可用，用户的红米也实测可用。
+ *     vivo / iQOO 还会在 JPEG 尾部追加私有段（[appendVivoTail]）。
+ *     vivo / iQOO 实测可用；未验证品牌也先走这条保守方案，保留独立 mp4。
  *
  *  2. **单文件**（[embed]）：把 MP4 原样追加到 JPEG 末尾，并在 JPEG 里插一段
  *     XMP 声明「末尾那 N 个字节是视频」。这是 Google 的 Motion Photo 规范，
- *     小米（HyperOS 官方文档写明相册扫 XMP 里的 `MicroVideo` / `MotionPhoto`）、
- *     OPPO / 一加、华为 / 荣耀、原生 Android 都按这条认。
+ *     小米 / 红米 / POCO 实测可被相册识别；OPPO / 荣耀 / 华为 / 三星等
+ *     按社区资料也类似，但尚未真机验证。
  *
  * 两条路都不重新编码，画质与原件一致；也都只读不写原件。
  * 注意：单文件那条**只支持 JPEG**，PNG / WebP / HEIC 没有可靠的追加位置。
@@ -202,6 +202,15 @@ object LivePhotoSynth {
 
     private fun hexToBytes(hex: String): ByteArray =
         ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    /** 取视频时长（毫秒）。给「实况图合成」页的封面貌似滑块当范围；拿不到返回 0。 */
+    fun videoDurationMs(file: File): Long = runCatching {
+        android.media.MediaMetadataRetriever().use { mmr ->
+            mmr.setDataSource(file.absolutePath)
+            mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+        }
+    }.getOrDefault(0L)
 
     fun isJpeg(file: File): Boolean = runCatching {
         RandomAccessFile(file, "r").use { raf ->

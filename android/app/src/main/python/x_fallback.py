@@ -37,7 +37,24 @@ SERVICES = [
 
 
 class XFallbackError(RuntimeError):
-    """备用链路失败。消息本身已写成「给用户看的话」，调用方直接展示即可。"""
+    """备用链路失败。消息本身已写成「给用户看的话」，调用方直接展示即可。
+
+    `fatal=True` 表示结论已经明确（推文不存在 / 已删除 / 受保护 / 无媒体），
+    换 yt-dlp 也不会有结果，上层应直接返回，别再白白多等一轮兜底。
+    """
+
+    def __init__(self, message: str, fatal: bool = False):
+        super().__init__(message)
+        self.fatal = fatal
+
+
+def _is_definitive(msg: str) -> bool:
+    """从服务返回的错误里判断是不是「换链路也没用」的定论。"""
+    text = (msg or "").lower()
+    return any(k in text for k in (
+        "not found", "deleted", "protected", "suspended", "private",
+        "不存在", "删除", "私密", "仅自己", "受保护", "冻结", "封禁",
+    ))
 
 
 class XNoMediaError(XFallbackError):
@@ -71,10 +88,15 @@ def _fetch(api_url: str, timeout: int) -> dict:
                 "解析服务提示「请求过于频繁」，请等几分钟再试。"
             ) from exc
         if exc.code == 404:
-            raise XFallbackError("这条推文不存在或已被删除。") from exc
+            raise XFallbackError("这条推文不存在、已被删除，或账号已设为私密。", fatal=True) from exc
         if 500 <= exc.code < 600:
             raise XFallbackError(
                 f"解析服务暂时故障（HTTP {exc.code}），请稍后重试。"
+            ) from exc
+        if exc.code in (401, 403):
+            raise XFallbackError(
+                "这条推文无法访问（受保护账号、已设为私密或已删除）。",
+                fatal=True,
             ) from exc
         raise XFallbackError(
             f"解析服务拒绝了这个请求（HTTP {exc.code}），可能已限制访问。"
@@ -114,8 +136,10 @@ def _extract(data: dict) -> dict:
     """
     code = data.get("code")
     if code is not None and code != 200:
+        message = str(data.get("message") or code)
         raise XFallbackError(
-            f"解析服务返回异常：{data.get('message') or code}。"
+            f"解析服务返回异常：{message}。",
+            fatal=_is_definitive(message),
         )
 
     status = data.get("status") or {}
@@ -146,7 +170,11 @@ def _extract(data: dict) -> dict:
             w, h = _wh_from_url(url)
         # X 的「动图」在接口里是 type=gif，但 URL 实际是无声 MP4。
         # 必须保留 gif 这个类型：下游要把它转成真正的 GIF，而不是当视频存。
-        kind = "gif" if str(v.get("type") or "").lower() == "gif" else "video"
+        # 兜底：个别响应会漏掉 type，但 tweet_video 这个路径本身就是 X 动图的
+        # 专用路径（普通视频走 ext_tw_video / amplify_video），按 URL 再认一次。
+        is_gif = (str(v.get("type") or "").lower() == "gif"
+                  or "/tweet_video/" in url.lower())
+        kind = "gif" if is_gif else "video"
         media.append({
             "kind": kind,
             "url": url,
@@ -239,6 +267,9 @@ def resolve(tweet_url: str, timeout: int = 20) -> dict:
             # 是一样，且调用方需要原样看到这个类型，所以直接往外抛、不包装。
             raise
         except XFallbackError as exc:
+            # 已删除 / 私密 / 不存在属于定论：保留 fatal 标记直接抛给上层
+            if exc.fatal:
+                raise
             last_error = f"{name}：{exc}"
         except Exception as exc:  # noqa: BLE001
             last_error = f"{name}：{type(exc).__name__}: {exc}"

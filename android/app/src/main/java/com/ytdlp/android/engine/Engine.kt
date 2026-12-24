@@ -115,6 +115,30 @@ object Engine {
         return ParseResult.Ok(Video.fromParseResult(obj))
     }
 
+    /** 抖音 BGM 后台补查的结果：把原声占位名换成真实歌曲名与演唱者。 */
+    data class BgmInfo(
+        val url: String = "",
+        val title: String = "",
+        val author: String = "",
+        val ext: String = "",
+    )
+
+    /**
+     * 解析结果已经展示后，再补查抖音 BGM 的真实歌曲名。
+     *
+     * 失败返回 null，调用方保持原有原声信息即可，不影响主结果。
+     */
+    fun enrichDouyinBgm(context: Context, id: String): BgmInfo? {
+        val obj = JSONObject(module(context).callAttr("enrich_bgm", id).toString())
+        if (!obj.optBoolean("ok")) return null
+        return BgmInfo(
+            url = obj.optString("bgm_url"),
+            title = obj.optString("bgm_title"),
+            author = obj.optString("bgm_author"),
+            ext = obj.optString("bgm_ext"),
+        )
+    }
+
     /**
      * 把 Kotlin 侧 WebView 取到的抖音数据交给引擎入库，返回统一记录。
      *
@@ -571,6 +595,8 @@ data class Download(
     val md5: String = "",
     /** 改写后的 MD5。空串表示没改（开关关着，或改写失败） */
     val md5After: String = "",
+    /** 本次下载实际写出的文件（绝对路径）。提示条用它显示文件名，扫描器只处理这些文件 */
+    val files: List<String> = emptyList(),
 ) {
     val isError: Boolean get() = type == "error"
     val isDone: Boolean get() = type == "done"
@@ -593,6 +619,11 @@ data class Download(
             seq = o.optLong("seq"),
             md5 = o.optString("md5"),
             md5After = o.optString("md5_after"),
+            files = o.optJSONArray("files")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i).takeIf { it.isNotBlank() }
+                }
+            }.orEmpty(),
         )
     }
 }

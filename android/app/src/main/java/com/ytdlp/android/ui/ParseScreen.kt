@@ -7,6 +7,17 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.compose.foundation.border
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -15,6 +26,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,12 +41,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -46,6 +62,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -69,6 +86,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import com.ytdlp.android.DouyinActivity
 import com.ytdlp.android.WeiboActivity
 import com.ytdlp.android.XhsActivity
@@ -85,21 +105,7 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val uriHandler = LocalUriHandler.current
     val context = LocalContext.current
 
-    // 输入框聚焦柔光的强度，0→1。不做成瞬时切换，150ms 过渡看着才不像闪一下。
-    var focused by remember { mutableStateOf(false) }
-    val glow by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = tween(150),
-        label = "input-glow",
-    )
-    // 颜色也要先在 composable 作用域里取出来：drawBehind 的 lambda 是绘制阶段的
-    // 普通 lambda，在里面读 tone（@Composable 属性）编译不过。
-    //
-    // 为什么不用网页端那个 accent-soft（#EEF2FE）：实测过，它铺在 #F5F6F8 的页面底上
-    // 只让颜色从 F5F6F8 变到约 F8F9FA —— 肉眼看不出有任何变化，这一圈等于白画。
-    // 改用 accent 蓝的 15% 透明度：浅色下约 #D8E0F6、深色下约 #1E263C，都能看到
-    // 一圈柔和的蓝色轮廓，但仍然不是硬边。
-    val glowColor = tone.accent.copy(alpha = 0.15f)
+    // 输入框聚焦柔光、边框与原生编辑行为都收进 LinkInput 里（见文件末尾）。
 
     // 抖音的浏览器模式解析页。它是个独立 Activity（WebView 需要窗口），
     // 解析完通过 setResult 把数据交回来。
@@ -167,87 +173,26 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             }
         }
 
-        // ---- 输入区 ----
-        Column(verticalArrangement = Arrangement.spacedBy(Dim.gap)) {
-            // 输入框 + 一键粘贴，对应 Windows 端的 .input-row。
-            // 手机上长按输入框才能粘贴，多一步操作；给个显式按钮更顺手。
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(Dim.gap),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .weight(1f)
-                        // 聚焦柔光：网页端 .input:focus 有 `box-shadow: 0 0 0 3px accent-soft`，
-                        // 安卓侧之前漏了，输入框获得焦点只是边框变个色，不够明确。
-                        //
-                        // 用 drawBehind 往外画一圈、而不是「加 padding 再铺底色」：
-                        // 后者会把这个 Row 撑高 6dp，输入框和下面的按钮间距跟着变；
-                        // drawBehind 画在布局边界之外，不占任何空间，零布局影响。
-                        .drawBehind {
-                            if (glow > 0f) {
-                                val r = 3.dp.toPx()
-                                drawRoundRect(
-                                    color = glowColor.copy(alpha = glowColor.alpha * glow),
-                                    topLeft = Offset(-r, -r),
-                                    size = Size(size.width + r * 2, size.height + r * 2),
-                                    cornerRadius = CornerRadius(Dim.radiusSm.toPx() + r),
-                                )
-                            }
-                        }
-                ) {
-                    OutlinedTextField(
-                        value = url,
-                        onValueChange = vm::onUrlChange,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { focused = it.isFocused },
-                        placeholder = { Text("粘贴视频链接…", fontSize = Font.body) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(Dim.radiusSm),
-                        trailingIcon = {
-                            if (url.isNotEmpty()) {
-                                IconButton(onClick = { vm.onUrlChange("") }) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "清空",
-                                        tint = tone.textMuted,
-                                    )
-                                }
-                            }
-                        },
-                        // 键盘上直接把「回车」变成「解析」，少一次点击
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { vm.parse() }),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = tone.accent,
-                            unfocusedBorderColor = tone.border,
-                            focusedContainerColor = tone.surface,
-                            unfocusedContainerColor = tone.surface,
-                            focusedTextColor = tone.text,
-                            unfocusedTextColor = tone.text,
-                            cursorColor = tone.accent,
-                        ),
-                    )
-                }
-                GhostButton(text = "粘贴", onClick = vm::pasteFromClipboard)
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
-                PrimaryButton(
-                    text = if (parse is ParseUi.Loading) "解析中…" else "解析",
-                    onClick = vm::parse,
-                    enabled = parse !is ParseUi.Loading,
-                    modifier = Modifier.weight(1f),
-                )
-                if (parse !is ParseUi.Idle) {
-                    GhostButton(
-                        text = "清空结果",
-                        onClick = vm::clearParse,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
+        // ---- 输入区：单行地址栏（输入框 + 粘贴 + 解析）----
+        // 原先分两行（输入框+粘贴 / 解析+清空结果），在结果出来前就占掉约 106dp，
+        // 把预览框压得很低。现在压成一行；「清空结果」移入结果卡片右上角。
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LinkInput(
+                url = url,
+                onUrlChange = vm::onUrlChange,
+                onGo = vm::parse,
+                modifier = Modifier.weight(1f),
+            )
+            TonalButton(text = "粘贴", onClick = vm::pasteFromClipboard)
+            PrimaryButton(
+                text = if (parse is ParseUi.Loading) "解析中…" else "解析",
+                onClick = vm::parse,
+                enabled = parse !is ParseUi.Loading,
+                modifier = Modifier.height(56.dp),
+            )
         }
 
         // ---- 结果区 ----
@@ -274,7 +219,7 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 // 只有「可能要出网」的链路才提 VPN。抖音 / 视频号走的是境内接口，
                 // 小红书 / 微博是本地 WebView，把它们套上这句话会让人白折腾一遍网络。
                 if (state.hint.contains("引擎") || state.hint.contains("第三方")) {
-                    Hint("境外站点可能要几十秒。若一直卡住，多半是 VPN 没开。")
+                    Hint("境外站点通常需要 4–6 秒或更久。若一直卡住，多半是 VPN 没开。")
                 }
             }
 
@@ -294,6 +239,13 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                     lineHeight = 22.sp,
                     color = tone.danger,
                 )
+                Spacer12()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TonalButton(text = "清空结果", onClick = vm::clearParse)
+                }
             }
 
             is ParseUi.NeedBrowser -> {
@@ -355,6 +307,8 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         download = download,
                         rewriteMd5 = settings.settings?.rewriteMd5OnDownload == true,
                         onToggleRewriteMd5 = { vm.setRewriteMd5(it) },
+                        galleryAuthorFolder = settings.settings?.galleryAuthorFolder == true,
+                        onToggleGalleryAuthorFolder = { vm.setGalleryAuthorFolder(it) },
                         onDownload = { spec -> vm.startDownload(state.video, spec = spec) },
                         onDownloadPage = { index, spec ->
                             vm.startDownload(state.video, index, spec)
@@ -362,6 +316,7 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         onCopy = { vm.copyText(state.video.sourceUrl) },
                         onOpenSource = { uriHandler.openUriSafe(state.video.sourceUrl) },
                         onDownloadBgm = { vm.downloadBgm(state.video) },
+                        onClear = vm::clearParse,
                     )
                 }
             }
@@ -375,12 +330,16 @@ private fun ResultCard(
     download: com.ytdlp.android.engine.Download,
     rewriteMd5: Boolean,
     onToggleRewriteMd5: (Boolean) -> Unit,
+    galleryAuthorFolder: Boolean,
+    onToggleGalleryAuthorFolder: (Boolean) -> Unit,
     onDownload: (String) -> Unit,
     onDownloadPage: (Int, String) -> Unit,
     onCopy: () -> Unit,
     onOpenSource: () -> Unit,
     onDownloadBgm: () -> Unit,
+    onClear: () -> Unit,
 ) {
+    val context = LocalContext.current
     // 图集当前看到第几张（0 起）。「下载这张」要下的是它。
     var page by remember(video.id) { mutableStateOf(0) }
     // 选中的下载档位（0 起）。引擎已把档位按「好 → 差」排好，所以第一项就是默认
@@ -396,9 +355,39 @@ private fun ResultCard(
     val canDownload = video.contentType != "preview" && video.contentType != "text"
     // 音频页解析出来的结果：没有视频画面，主操作直接是下载 BGM
     val isAudio = video.contentType == "audio"
+
+    // 图集 / 实况图的 BGM 预览：默认静音，点作者行最右侧的小喇叭才循环播放；
+    // 实况片段自身的声音保持原样（与 BGM 共存，抖音作品本身也是共存的）。
+    val hasBgm = video.isGallery && video.bgmUrl.isNotBlank()
+    var bgmOn by remember(video.id) { mutableStateOf(false) }
+    val bgmPlayer = remember(video.id) { mutableStateOf<ExoPlayer?>(null) }
+    DisposableEffect(video.id) {
+        onDispose {
+            bgmPlayer.value?.release()
+            bgmPlayer.value = null
+        }
+    }
+    fun toggleBgm() {
+        if (!hasBgm) return
+        val next = !bgmOn
+        if (next) {
+            val p = bgmPlayer.value ?: ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.fromUri(video.bgmUrl))
+                repeatMode = Player.REPEAT_MODE_ONE
+                volume = 1f
+                prepare()
+            }.also { bgmPlayer.value = it }
+            p.playWhenReady = true
+        } else {
+            bgmPlayer.value?.playWhenReady = false
+        }
+        bgmOn = next
+    }
+
     Card {
-        // 平台 + 作者一行
+        // 平台 + 来源 + 清空结果一行
         Row(
+            Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
         ) {
@@ -412,6 +401,10 @@ private fun ResultCard(
                     color = tone.accent,
                 )
             }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onClear) {
+                Text("清空结果", fontSize = Font.meta, color = tone.textMuted)
+            }
         }
 
         Spacer(Modifier.height(Dim.gap))
@@ -422,6 +415,8 @@ private fun ResultCard(
             fontWeight = FontWeight.SemiBold,
             lineHeight = 23.sp,
             color = tone.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
 
         val meta = buildList {
@@ -429,26 +424,48 @@ private fun ResultCard(
             if (video.uploaderId.isNotBlank()) add(video.uploaderId)
             formatDuration(video.duration).takeIf { it.isNotBlank() }?.let { add(it) }
         }
-        if (meta.isNotEmpty()) {
+        if (meta.isNotEmpty() || hasBgm) {
             Spacer(Modifier.height(Dim.gapSm))
-            Text(meta.joinToString(" · "), fontSize = Font.meta, color = tone.textMuted)
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+            ) {
+                if (meta.isNotEmpty()) {
+                    Text(
+                        meta.joinToString(" · "),
+                        fontSize = Font.meta,
+                        color = tone.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                // 喇叭放在作者名称这一行的最右侧；只在有 BGM 的图集 / 实况图上出现
+                if (hasBgm) {
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(if (bgmOn) tone.accentSoft else tone.surfaceHover)
+                            .clickable(onClick = { toggleBgm() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (bgmOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                            contentDescription = if (bgmOn) "关闭背景音乐" else "播放背景音乐",
+                            tint = if (bgmOn) tone.accent else tone.textMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
         }
 
-        val spec = buildList {
-            video.quality.takeIf { it.isNotBlank() }?.let { add(it) }
-            video.filesize.takeIf { it.isNotBlank() }?.let { add(it) }
-        }
-        if (spec.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
-            Text(spec.joinToString(" · "), fontSize = Font.meta, color = tone.textMuted)
-        }
-
-        // 正文。默认折 4 行，长文不把下载按钮顶出屏幕。
-        if (video.description.isNotBlank()) {
-            Spacer(Modifier.height(Dim.gap))
-            BodyBlock(video.description)
-        }
-
+        // 预览优先：标题 / 作者之后直接放预览框，正文与画质说明挪到预览下面，
+        // 让视频画面 / 图集框整体更靠上、更显眼。
         Spacer(Modifier.height(Dim.gapLg))
 
         if (video.isGallery) {
@@ -468,6 +485,21 @@ private fun ResultCard(
                 download.isDone && it.isNotBlank() && download.url == video.sourceUrl
             }
             PlayerBox(video, source = justDownloaded ?: video.playSource)
+        }
+
+        val spec = buildList {
+            video.quality.takeIf { it.isNotBlank() }?.let { add(it) }
+            video.filesize.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+        if (spec.isNotEmpty()) {
+            Spacer(Modifier.height(Dim.gapSm))
+            Text(spec.joinToString(" · "), fontSize = Font.meta, color = tone.textMuted)
+        }
+
+        // 正文。默认折 1 行；展开后可看全文。
+        if (video.description.isNotBlank()) {
+            Spacer(Modifier.height(Dim.gap))
+            BodyBlock(video.description)
         }
 
         // 「下载时自动改 MD5」开关放在下载按钮**上方** —— 它描述的是
@@ -511,6 +543,33 @@ private fun ResultCard(
                     enabled = !download.active,
                 )
             }
+            // 图集按作者分文件夹：放在下载区，下载前就能看到当前状态和实际落盘路径；
+            // 设置页不再保留入口，避免两处状态看起来不同步。
+            if (video.isGallery) {
+                Spacer(Modifier.height(Dim.gap))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("图集按作者分文件夹", fontSize = Font.meta, color = tone.text)
+                        Text(
+                            if (galleryAuthorFolder) {
+                                "保存到：下载 / 作者名 / 标题_01.jpg"
+                            } else {
+                                "保存到：下载 / 标题_01_作者.jpg（平铺，不建作者目录）"
+                            },
+                            fontSize = Font.hint,
+                            color = tone.textMuted,
+                        )
+                    }
+                    Switch(
+                        checked = galleryAuthorFolder,
+                        onCheckedChange = onToggleGalleryAuthorFolder,
+                        enabled = !download.active,
+                    )
+                }
+            }
         }
 
         Spacer(Modifier.height(Dim.gapLg))
@@ -538,7 +597,10 @@ private fun ResultCard(
                 modifier = Modifier.fillMaxWidth(),
             )
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+            ) {
                 PrimaryButton(
                     text = if (download.active) "下载中…" else if (video.isGallery) "下载全部" else "下载",
                     onClick = { onDownload(tierSpec) },
@@ -547,11 +609,10 @@ private fun ResultCard(
                 )
                 // 图集才给「下载这张」：视频没有"第几张"的概念
                 if (video.isGallery) {
-                    GhostButton(
+                    TonalButton(
                         text = "下载第 ${page + 1} 张",
                         onClick = { onDownloadPage(page + 1, tierSpec) },
                         enabled = !download.active,
-                        modifier = Modifier.weight(1f),
                     )
                 }
                 // 档位选择器放最右：它是次要操作，靠边不抢下载按钮的位置。
@@ -569,43 +630,50 @@ private fun ResultCard(
 
         Spacer(Modifier.height(Dim.gap))
 
-        // 「复制链接」单独占一整行（与「打开原视频」同款）。
-        // 原先它挤在上面那一行里，档位选择器一出现（抖音这类多档位平台）就被压得
-        // 只剩很窄一条，中文被折成两行 —— 用户反复反馈过。放成整行就不存在被挤的问题。
-        GhostButton(
-            text = "复制链接",
-            onClick = onCopy,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Spacer(Modifier.height(Dim.gap))
-
-        // BGM：只有平台确实给了原声直链才显示。它是独立于视频档位的下载，
-        // 放在「复制链接」之后，不和主下载按钮抢位置。
+        // BGM：只有平台确实给了原声直链才显示。压缩成一行：歌名在左、下载小胶囊在右。
         if (video.bgmUrl.isNotBlank() && !isAudio) {
             val bgm = buildList {
                 video.bgmTitle.takeIf { it.isNotBlank() }?.let { add(it) }
                 video.bgmAuthor.takeIf { it.isNotBlank() }?.let { add(it) }
             }.joinToString(" · ")
-            if (bgm.isNotBlank()) {
-                Text("BGM：$bgm", fontSize = Font.meta, color = tone.textMuted)
-                Spacer(Modifier.height(Dim.gapSm))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+            ) {
+                Text(
+                    "BGM：" + bgm.ifBlank { "原声" },
+                    fontSize = Font.meta,
+                    color = tone.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TonalButton(
+                    text = "下载 BGM",
+                    onClick = onDownloadBgm,
+                    enabled = !download.active,
+                )
             }
-            GhostButton(
-                text = "下载 BGM",
-                onClick = onDownloadBgm,
-                enabled = !download.active,
-                modifier = Modifier.fillMaxWidth(),
-            )
             Spacer(Modifier.height(Dim.gap))
         }
 
-        // 打开原视频也单独占一行，理由同上
-        GhostButton(
-            text = if (isAudio) "打开原音频" else "打开原视频",
-            onClick = onOpenSource,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        // 次操作统一成浅蓝胶囊，并排一行，不再各自占满整行
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+        ) {
+            TonalButton(
+                text = "复制链接",
+                onClick = onCopy,
+                modifier = Modifier.weight(1f),
+            )
+            TonalButton(
+                text = if (isAudio) "打开原音频" else "打开原视频",
+                onClick = onOpenSource,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -652,7 +720,18 @@ private fun TierSelector(
             )
             Text("▾", fontSize = Font.meta, color = fg)
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        // 列表用半透明表面色 + 描边：所有平台的档位选择器都走这个组件，改这里即全局生效；
+        // tonalElevation 归零，避免 Material3 再叠一层不透明底色把透明度吃掉。
+        // 透明度比原先略高（0.88 → 0.80），但保留边框与阴影，让用户仍能看清菜单边界。
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = RoundedCornerShape(Dim.radius),
+            containerColor = tone.surface.copy(alpha = 0.80f),
+            tonalElevation = 0.dp,
+            shadowElevation = 6.dp,
+            border = BorderStroke(1.dp, tone.border),
+        ) {
             tiers.forEachIndexed { i, tier ->
                 DropdownMenuItem(
                     text = {
@@ -692,9 +771,10 @@ private fun shortTierLabel(label: String?): String =
     (label ?: "").substringBefore(" · ").ifBlank { "规格" }
 
 /**
- * 正文块：默认折 4 行，长文可展开/收起，并支持一键复制。
+ * 正文块：折叠时只占 1 行，长文可展开/收起，并支持长按选择与一键复制。
  *
- * 微信文章的正文动辄上千字，全量铺开会把播放区和下载按钮顶出屏幕，所以默认折叠。
+ * 微信文章的正文动辄上千字，全量铺开会把预览播放区顶下去，所以默认只显示一行；
+ * 展开后可看全文。SelectionContainer 让用户能长按并拖动选择任意一段文字。
  * 复制按钮只复制正文本身（不含标题），和用户对「复制正文」的直觉一致。
  */
 @Composable
@@ -702,14 +782,16 @@ private fun BodyBlock(text: String) {
     var expanded by remember(text) { mutableStateOf(false) }
     val context = LocalContext.current
     Column {
-        Text(
-            text,
-            fontSize = Font.meta,
-            lineHeight = 20.sp,
-            color = tone.textMuted,
-            maxLines = if (expanded) Int.MAX_VALUE else 4,
-            overflow = TextOverflow.Ellipsis,
-        )
+        SelectionContainer {
+            Text(
+                text,
+                fontSize = Font.meta,
+                lineHeight = 20.sp,
+                color = tone.textMuted,
+                maxLines = if (expanded) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
             TextButton(onClick = { expanded = !expanded }) {
                 Text(if (expanded) "收起" else "展开", fontSize = Font.meta, color = tone.accent)
@@ -743,4 +825,120 @@ internal fun openStorageSettings(context: Context) {
 
     runCatching { context.startActivity(direct) }
         .onFailure { runCatching { context.startActivity(fallback) } }
+}
+
+/**
+ * 链接输入框。
+ *
+ * 为什么不用 Compose 的 OutlinedTextField：单行 TextField 里长链接超出输入框宽度后，
+ * 拖动光标手柄到输入框外时文字不会继续跟着横向滚动，光标停在可见文字边缘（用户反馈）。
+ * 这里改用系统原生 EditText：它自带的单行编辑行为就是「光标拖到哪、文字滚到哪」，
+ * 与其它安卓应用一致；外观仍由外层 Compose 盒子画（圆角、边框、聚焦柔光）。
+ */
+@Composable
+private fun LinkInput(
+    url: String,
+    onUrlChange: (String) -> Unit,
+    onGo: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val glow by animateFloatAsState(
+        targetValue = if (focused) 1f else 0f,
+        animationSpec = tween(150),
+        label = "input-glow",
+    )
+    val glowColor = tone.accent.copy(alpha = 0.15f)
+    val shape = RoundedCornerShape(Dim.radiusSm)
+    // AndroidView 的 update lambda 不是 @Composable，颜色要先在这里取成 Int
+    val textColor = tone.text.toArgb()
+    val hintColor = tone.textMuted.toArgb()
+    val accentColor = tone.accent.toArgb()
+
+    // AndroidView 的 factory / TextWatcher 只创建一次，用 rememberUpdatedState 防止
+    // 闭包拿到旧的 url / 回调（否则输入删回原值时会被误判成「没变化」）。
+    val currentUrl by rememberUpdatedState(url)
+    val currentOnUrlChange by rememberUpdatedState(onUrlChange)
+    val currentOnGo by rememberUpdatedState(onGo)
+
+    Row(
+        modifier
+            .height(56.dp)
+            .drawBehind {
+                if (glow > 0f) {
+                    val r = 3.dp.toPx()
+                    drawRoundRect(
+                        color = glowColor.copy(alpha = glowColor.alpha * glow),
+                        topLeft = Offset(-r, -r),
+                        size = Size(size.width + r * 2, size.height + r * 2),
+                        cornerRadius = CornerRadius(Dim.radiusSm.toPx() + r),
+                    )
+                }
+            }
+            .clip(shape)
+            .background(tone.surface)
+            .border(1.dp, if (focused) tone.accent else tone.border, shape)
+            .padding(start = 14.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AndroidView(
+            modifier = Modifier.weight(1f),
+            factory = { ctx ->
+                EditText(ctx).apply {
+                    background = null
+                    setPadding(0, 0, 0, 0)
+                    isSingleLine = true
+                    setHorizontallyScrolling(true)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    imeOptions = EditorInfo.IME_ACTION_GO
+                    includeFontPadding = false
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setOnEditorActionListener { _, actionId, _ ->
+                        if (actionId == EditorInfo.IME_ACTION_GO) {
+                            currentOnGo()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    addTextChangedListener(object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                        override fun afterTextChanged(s: Editable?) {
+                            val text = s?.toString().orEmpty()
+                            if (text != currentUrl) currentOnUrlChange(text)
+                        }
+                    })
+                    setOnFocusChangeListener { _, hasFocus -> focused = hasFocus }
+                }
+            },
+            update = { edit ->
+                edit.hint = "粘贴视频链接…"
+                edit.setTextColor(textColor)
+                edit.setHintTextColor(hintColor)
+                edit.highlightColor = (accentColor and 0x00FFFFFF) or 0x47000000
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    edit.textCursorDrawable?.setTint(accentColor)
+                }
+                if (edit.text.toString() != url) {
+                    edit.setText(url)
+                    edit.setSelection(url.length)
+                }
+            },
+        )
+        if (url.isNotEmpty()) {
+            IconButton(
+                onClick = { onUrlChange("") },
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "清空链接",
+                    tint = tone.textMuted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
 }

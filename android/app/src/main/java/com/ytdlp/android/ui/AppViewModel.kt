@@ -16,9 +16,12 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ytdlp.android.BuildConfig
+import com.ytdlp.android.engine.DeviceProfile
+import com.ytdlp.android.engine.DeviceProfileStore
 import com.ytdlp.android.engine.Download
 import com.ytdlp.android.engine.DownloadItem
 import com.ytdlp.android.engine.Engine
+import com.ytdlp.android.engine.LivePhotoStrategy
 import com.ytdlp.android.engine.Settings
 import com.ytdlp.android.engine.UpdateChecker
 import com.ytdlp.android.engine.Video
@@ -39,6 +42,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -184,7 +189,22 @@ data class Md5Ui(
 )
 
 /**
- * 「实况」页的状态：一张图 + 一段视频 + 输出格式开关。
+ * 实况图合成方式。
+ *
+ * [AUTO] 跟随 [DeviceProfile] 的品牌自动策略（A / C / D 之一）；
+ * A / B / C / D 对应实况诊断页的四类候选样本，只在合成页底部的开发者选项里
+ * 临时覆盖测试，普通用户界面不暴露。
+ */
+enum class LiveSynthMode(val code: String, val desc: String) {
+    AUTO("自动", "跟随品牌自动策略"),
+    A("A", "同名双文件（不写厂商字段）"),
+    B("B", "同名双文件 + live_photo 字段（无尾段）"),
+    C("C", "同名双文件 + vivo 尾段 + live_photo 字段"),
+    D("D", "单文件 Motion Photo（XMP + 内嵌 MP4）"),
+}
+
+/**
+ * 「实况」页的状态：一张图 + 一段视频 + 封面选帧 + 合成方式覆盖。
  *
  * 页面只做三件事（选图 / 选视频 / 保存），所以状态很浅；真正的工作在
  * [LivePhotoSynth] 里，全部是纯文件操作，不依赖网络也不依赖引擎。
@@ -207,10 +227,22 @@ data class LiveUi(
      */
     val namePrefix: String = "",
     /**
-     * false（默认）= 同名配对 + 写 `live_photo` 字段，vivo / 红米这条已实测；
-     * true = 单文件（JPEG 内嵌 MP4 + XMP），小米 / OPPO / 华为 / 原生走这条。
+     * 手动覆盖的合成方式，默认 [LiveSynthMode.AUTO] 走品牌自动策略。
+     * 只在合成页会话内有效，离开页面后重置为 AUTO。
      */
-    val singleFile: Boolean = false,
+    val synthMode: LiveSynthMode = LiveSynthMode.AUTO,
+    /** 已选视频时长（毫秒）；0 表示未知，此时不显示封面选帧条 */
+    val videoDurationMs: Long = 0L,
+    /**
+     * 手动选择的封面时间点（毫秒）。选视频时默认落在时长中点（与旧版自动抽帧
+     * 的位置一致），用户拖动滑杆可改；-1 表示未知/由保存逻辑自行取中点。
+     */
+    val coverPositionMs: Long = -1L,
+    /**
+     * 用户是否手动拖过封面滑杆。拖过之后保存时以滑杆位置抽帧为准，
+     * 不再复用同目录的同名原图，避免「拖了但保存没生效」。
+     */
+    val coverManual: Boolean = false,
     val working: Boolean = false,
     val error: String = "",
     val notice: String? = null,
@@ -230,6 +262,9 @@ sealed interface UpdateUi {
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Application get() = getApplication()
+
+    /** 首次启动时检测并落盘，后续每次保存只读缓存；具体策略见 DeviceProfile */
+    private val deviceProfile: DeviceProfile by lazy { DeviceProfileStore.get(ctx) }
 
     private val _parse = MutableStateFlow<ParseUi>(ParseUi.Idle)
     val parse: StateFlow<ParseUi> = _parse.asStateFlow()
@@ -289,6 +324,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // 若把 _needStoragePermission 写在文件末尾，init 执行时它还是 null，
     // 会抛 "Attempt to invoke ... setValue on a null object reference"。
     private var parseJob: Job? = null
+    private var bgmJob: Job? = null
 
     /**
      * 已经通知过相册收录的那次「完成」（用 Download.seq 标识）。
@@ -401,6 +437,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 用户操作，不能再过一次授权门禁、也不能把 `trialCharged` 重置后重复扣次数。
      */
     private fun launchParse(target: String) {
+        bgmJob?.cancel()
         _parse.value = ParseUi.Loading(loadingHint(target))
         parseJob = viewModelScope.launch {
             // Python 调用是阻塞的，withTimeoutOrNull 拦不住它 —— 超时后界面
@@ -411,7 +448,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { Engine.parseUrl(ctx, target) }
                 }
             }
-            _parse.value = when {
+            val next = when {
                 result == null -> ParseUi.Failed(
                     "解析超时（${Engine.TIMEOUT_MS / 1000} 秒）。" +
                         "境外站点（YouTube / Instagram / X）需要开着 VPN。"
@@ -441,6 +478,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            _parse.value = next
+            if (next is ParseUi.Done) maybeEnrichDouyinBgm(next.video)
+        }
+    }
+
+    /**
+     * 抖音 BGM 真实歌曲名改为后台补查。
+     *
+     * 解析阶段先用 feed 里的原声信息立即出结果，补查完成再更新界面与历史库；
+     * music/detail 慢或失败都不会让用户继续干等。
+     */
+    private fun maybeEnrichDouyinBgm(video: Video) {
+        if (video.platform != "抖音" || video.bgmUrl.isBlank()) return
+        if (video.bgmTitle.isNotBlank() && !video.bgmTitle.endsWith("原声")) return
+        bgmJob?.cancel()
+        bgmJob = viewModelScope.launch {
+            val bgm = withContext(Dispatchers.IO) {
+                runCatching { Engine.enrichDouyinBgm(ctx, video.id) }.getOrNull()
+            } ?: return@launch
+            val current = _parse.value
+            if (current is ParseUi.Done && current.video.id == video.id) {
+                _parse.value = ParseUi.Done(
+                    current.video.copy(
+                        bgmUrl = bgm.url.ifBlank { current.video.bgmUrl },
+                        bgmTitle = bgm.title.ifBlank { current.video.bgmTitle },
+                        bgmAuthor = bgm.author.ifBlank { current.video.bgmAuthor },
+                        bgmExt = bgm.ext.ifBlank { current.video.bgmExt },
+                    )
+                )
+            }
+            refreshHistory()
         }
     }
 
@@ -580,7 +648,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (state.isDone && state.seq != scannedSeq) {
                         scannedSeq = state.seq
                         refreshHistory()
-                        notifyMediaScanner(state.path)
+                        notifyMediaScanner(state.path, state.files)
                     }
                 }
                 delay(if (_download.value.active) 700 else 2000)
@@ -606,33 +674,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * scanFile 只是发起一次扫描请求，是异步的且不阻塞；失败（比如文件落在
      * 应用私有目录、系统没权限扫）也只是不收录，不影响下载本身。
      */
-    private fun notifyMediaScanner(path: String) {
-        if (path.isBlank()) return
+    private fun notifyMediaScanner(path: String, files: List<String>) {
+        // 只处理本次下载真正写出的文件。以前只要 path 是目录就把整个目录扫一遍 ——
+        // 图集直接存在 Download 根目录时，这会把用户以前保存的所有图片都重新处理：
+        // 给旧实况图再次追加 vivo 尾段（改写内容与修改时间），相册就会把这些旧图
+        // 当成刚保存的「最新图片」。files 为空且 path 是目录时宁可不扫。
+        val candidates = files.map(::File).filter { it.isFile }
+            .ifEmpty {
+                val f = File(path)
+                if (path.isNotBlank() && f.isFile) listOf(f) else emptyList()
+            }
+        if (candidates.isEmpty()) return
         // 目录里可能有几十张图要转码，不能在主线程做
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val f = File(path)
-                val files = if (f.isDirectory) {
-                    (f.listFiles() ?: emptyArray()).filter { it.isFile }
-                } else {
-                    listOf(f)
-                }
                 // WebP 先转成真 JPEG 再交给相册，原因见 convertWebpToJpeg
-                val targets = files.map { file ->
+                val targets = candidates.map { file ->
                     if (file.extension.equals("webp", true)) {
-                        runCatching { convertWebpToJpeg(file) }.getOrDefault(file).absolutePath
+                        runCatching { convertWebpToJpeg(file) }.getOrDefault(file)
                     } else {
-                        file.absolutePath
+                        file
                     }
                 }
                 if (targets.isEmpty()) return@runCatching
+                // 按机型策略落最终形态：Motion Photo 品牌把同名图片 + mp4 合成单文件；
+                // vivo / iQOO 保留双文件并追加私有尾段；其他品牌保持原始文件不动。
+                val finalTargets = if (deviceProfile.prefersSingleFile) {
+                    mergeMotionPhotos(targets)
+                } else {
+                    targets
+                }
+                if (finalTargets.isEmpty()) return@runCatching
                 // 顺序不能换：先给配对图片追加 vivo 私有段（id 在这里定下），
                 // 再扫描入库（_size 才对得上），最后拿同一批 id 写媒体库字段。
-                val pairs = if (f.isDirectory) prepareLivePhotos(f) else emptyList()
+                val pairs = prepareLivePhotos(finalTargets)
                 // 扫完（每个文件回调一次）再登记实况图：登记要改 MediaStore 里的记录，
                 // 而记录是扫描之后才存在的，所以必须等它扫完。
-                val left = AtomicInteger(targets.size)
-                MediaScannerConnection.scanFile(ctx, targets.toTypedArray(), null) { _, _ ->
+                val left = AtomicInteger(finalTargets.size)
+                MediaScannerConnection.scanFile(
+                    ctx, finalTargets.map { it.absolutePath }.toTypedArray(), null
+                ) { _, _ ->
                     if (left.decrementAndGet() == 0) applyLivePhotos(pairs)
                 }
             }
@@ -708,16 +789,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 这个字段名是厂商私有的，换品牌未必叫这个，所以整段是「能写就写」：
      * 写不上就安静跳过 —— 文件本身该在还在，不影响任何别的功能。
      */
-    private fun prepareLivePhotos(dir: File): List<Triple<File, File, String>> {
+    /**
+     * 把「同名图片 + mp4」合并成单文件动态照片（JPEG 插 XMP + 末尾追加 MP4）。
+     *
+     * 只在按机型策略选中 Motion Photo 的机器上执行。合并成功后用原图片文件名
+     * 替换原文件、删除配对 mp4，只让相册看到一张会动的照片；任何一步失败都保留
+     * 原来的两个文件，不影响用户拿到文件。
+     */
+    private fun mergeMotionPhotos(files: List<File>): List<File> {
+        val result = files.filter { it.isFile }.toMutableList()
+        val jpegExts = setOf("jpg", "jpeg")
+        val images = result.filter { it.extension.lowercase(Locale.ROOT) in jpegExts }
+        for (image in images) {
+            val mp4 = result.firstOrNull {
+                it.isFile &&
+                    it.parentFile == image.parentFile &&
+                    it.nameWithoutExtension == image.nameWithoutExtension &&
+                    it.extension.equals("mp4", true)
+            } ?: continue
+            val tmp = File(image.parentFile, ".${image.name}.motion.tmp")
+            val ok = runCatching {
+                LivePhotoSynth.embed(image, mp4, tmp)
+                // 同目录原子替换，失败时原图仍在；临时文件无论成败都清掉
+                Files.move(
+                    tmp.toPath(), image.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+                if (mp4.delete()) result.remove(mp4)
+            }.also { if (it.isFailure) tmp.delete() }.isSuccess
+            if (!ok) {
+                // embed 失败时可能留下 tmp；原始图片与 mp4 均未改动，交给扫描器照常收录
+                continue
+            }
+        }
+        return result.filter { it.isFile }
+    }
+
+    private fun prepareLivePhotos(files: List<File>): List<Triple<File, File, String>> {
         val pairs = mutableListOf<Triple<File, File, String>>()
+        // 只有 vivo / iQOO 使用厂商私有尾段 + MediaStore 字段；其他品牌不能写这套数据
+        if (!deviceProfile.usesVivoTail) return pairs
         runCatching {
             val imageExts = setOf("jpg", "jpeg", "webp", "png")
-            dir.listFiles()
-                ?.filter { it.isFile && it.extension.lowercase() in imageExts }
-                ?.forEach { image ->
+            // 只配本次写出的文件：同目录里以前存在的同名 mp4 不能拿来配对，
+            // 否则单独下一张静态图就可能把旧实况图重新改一遍。
+            val present = files.filter { it.isFile }
+            present
+                .filter { it.extension.lowercase() in imageExts }
+                .forEach { image ->
                     // 配对靠「同名」：图片与那段动效视频同名，只有扩展名不同
-                    val mp4 = File(dir, image.nameWithoutExtension + ".mp4")
-                    if (!mp4.exists()) return@forEach
+                    val mp4 = present.firstOrNull {
+                        it.parentFile == image.parentFile &&
+                            it.nameWithoutExtension == image.nameWithoutExtension &&
+                            it.extension.equals("mp4", true)
+                    } ?: return@forEach
                     val id = nextLivePhotoId()
                     // 先写文件尾的私有段，再交给扫描：媒体库的 _size 是扫描时读的
                     LivePhotoSynth.appendVivoTail(image, id)
@@ -729,7 +854,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 扫描完成后再写媒体库字段：id 必须与图片尾部那段私有数据里的完全一致。 */
     private fun applyLivePhotos(pairs: List<Triple<File, File, String>>) {
-        pairs.forEach { (image, mp4, id) -> stampLivePhotoPair(image, mp4, id) }
+        // 这里运行在 MediaScanner 的回调里，已经不在外层 runCatching 范围内；
+        // 厂商字段在部分系统版本 / 机型上可能不可写，单对失败必须静默跳过，不能崩溃。
+        pairs.forEach { (image, mp4, id) ->
+            runCatching { stampLivePhotoPair(image, mp4, id) }
+        }
     }
 
     /**
@@ -768,12 +897,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun putLivePhoto(collection: Uri, id: Long, stamp: String) {
         val values = ContentValues().apply { put("live_photo", stamp) }
-        ctx.contentResolver.update(
-            collection,
-            values,
-            "${MediaStore.MediaColumns._ID} = ?",
-            arrayOf(id.toString()),
-        )
+        runCatching {
+            ctx.contentResolver.update(
+                collection,
+                values,
+                "${MediaStore.MediaColumns._ID} = ?",
+                arrayOf(id.toString()),
+            )
+        }
     }
 
     // ---- 历史 ----
@@ -1058,16 +1189,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _live.value = _live.value.copy(working = true, error = "", notice = null)
             val r = withContext(Dispatchers.IO) {
-                runCatching { LivePhotoSynth.pick(ctx, uri, if (video) "video" else "image") }
+                runCatching {
+                    val picked = LivePhotoSynth.pick(ctx, uri, if (video) "video" else "image")
+                    val duration = if (video) LivePhotoSynth.videoDurationMs(picked.file) else 0L
+                    picked to duration
+                }
             }
             _live.value = r.fold(
-                onSuccess = { p ->
+                onSuccess = { (p, duration) ->
                     if (video) {
                         _live.value.copy(
                             working = false,
                             videoPath = p.file.absolutePath,
                             videoLabel = p.label,
                             videoRev = _live.value.videoRev + 1,
+                            videoDurationMs = duration,
+                            coverPositionMs = if (duration > 0) duration / 2 else -1L,
+                            coverManual = false,
                         )
                     } else {
                         _live.value.copy(
@@ -1085,9 +1223,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 切换输出格式。不清已选的素材，用户改主意时不用重新选一遍。 */
-    fun setLiveSingleFile(enabled: Boolean) {
-        _live.value = _live.value.copy(singleFile = enabled, error = "")
+    /** 手动选择封面帧的时间点（毫秒），只在没有另选图片时生效。 */
+    fun setLiveCoverPosition(ms: Long) {
+        val s = _live.value
+        val clamped = if (s.videoDurationMs > 0) ms.coerceIn(0L, s.videoDurationMs) else ms.coerceAtLeast(0L)
+        _live.value = s.copy(coverPositionMs = clamped, coverManual = true)
+    }
+
+    /** 当前机型按品牌自动采用的实况合成方式，供合成页「自动」项展示实际结果。 */
+    val liveAutoMode: LiveSynthMode
+        get() = when (deviceProfile.strategy) {
+            LivePhotoStrategy.VIVO_DUAL -> LiveSynthMode.C
+            LivePhotoStrategy.MOTION_PHOTO -> LiveSynthMode.D
+            LivePhotoStrategy.SAME_NAME_PAIR -> LiveSynthMode.A
+        }
+
+    /** 开发者选项里手动覆盖合成方式；AUTO 恢复跟随品牌，离开合成页时自动复位。 */
+    fun setLiveSynthMode(mode: LiveSynthMode) {
+        _live.value = _live.value.copy(synthMode = mode, error = "")
     }
 
     /** 改输出文件名前缀。空串表示回到默认（素材名_实况 / 拿不到素材名时用「实况」）。 */
@@ -1206,6 +1359,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         viewModelScope.launch {
             _live.value = s.copy(working = true, error = "", notice = null)
+            val mode = if (s.synthMode == LiveSynthMode.AUTO) liveAutoMode else s.synthMode
             val r = withContext(Dispatchers.IO) {
                 runCatching {
                     val dir = File(Engine.settings(ctx).outputDir).apply { mkdirs() }
@@ -1218,8 +1372,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 没选图时先找「同目录、同文件名」的图片：从本应用下载的实况图
                     // 就是 01.jpg + 01.mp4 同名配对，重新合成时直接复用原图，
                     // 比从视频抽帧清晰得多（抽帧会再经历一次有损视频 + JPEG 编码）。
-                    val sibling = if (s.imagePath.isBlank()) {
-                        findSiblingImage(vid, jpegOnly = s.singleFile)
+                    // 但用户手动拖过滑杆后，就按滑杆位置抽帧，否则会出现「拖了没生效」。
+                    val sibling = if (s.imagePath.isBlank() && !s.coverManual) {
+                        findSiblingImage(vid, jpegOnly = mode == LiveSynthMode.D)
                     } else null
                     val cover: File = if (s.imagePath.isNotBlank()) {
                         val img = File(s.imagePath)
@@ -1238,7 +1393,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                         ) +
                                     "两者画幅比例不同。实况图的封面必须和视频同画幅，否则相册播放时画面会跳变 —— " +
                                     "分辨率不同没关系，比例一致就行。" +
-                                    "请换一张同比例的图，或者清空图片让系统自动抽首帧。"
+                                    "请换一张同比例的图，或者清空图片让系统从视频抽帧（可拖动选择封面）。"
                             )
                         }
                         img
@@ -1251,9 +1406,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         // 观感就是「播了一段视频」；手机拍的实况图封面本来就落在视频
                         // 中段，长按时会先看到静图、再跳回开头播放，才有「动起来」的过渡。
                         val coverPath = File(LivePhotoSynth.workDir(ctx), "cover.jpg")
-                        val durSec = Md5Media.probe(vid, Md5Media.VIDEO).durationMs / 1000.0
+                        val durMs = Md5Media.probe(vid, Md5Media.VIDEO).durationMs
+                        val posMs = if (s.coverPositionMs >= 0 && s.videoDurationMs > 0) {
+                            // 拖到最末尾时精确抽帧可能没有画面，留 50ms 余量
+                            s.coverPositionMs.coerceIn(0L, maxOf(0L, s.videoDurationMs - 50L))
+                        } else {
+                            durMs / 2
+                        }
                         val res = Engine.extractCover(
-                            ctx, vid.absolutePath, coverPath.absolutePath, durSec / 2,
+                            ctx, vid.absolutePath, coverPath.absolutePath, posMs / 1000.0,
                         )
                         if (!res.ok) throw IllegalStateException(
                             "从视频抽取封面失败：${res.error.ifBlank { "未知原因" }}"
@@ -1272,7 +1433,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         LivePhotoSynth.defaultOutputBase(src)
                     }
                     val stem = "${base}_$stamp"
-                    if (s.singleFile) {
+                    if (mode == LiveSynthMode.D) {
                         val out = LivePhotoSynth.uniqueOut(dir, stem)
                         LivePhotoSynth.embed(cover, vid, out)
                         MediaScannerConnection.scanFile(
@@ -1281,17 +1442,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         out
                     } else {
                         val files = LivePhotoSynth.pair(cover, vid, dir, stem)
-                        // 三步顺序不能换：写文件尾私有段（id 在这里定）→ 扫描入库 →
-                        // 写媒体库字段。只登记本次这一对，不扫全目录。
-                        val id = nextLivePhotoId()
-                        LivePhotoSynth.appendVivoTail(files[0], id)
-                        val left = AtomicInteger(files.size)
-                        MediaScannerConnection.scanFile(
-                            ctx, files.map { it.absolutePath }.toTypedArray(), null,
-                        ) { _, _ ->
-                            if (left.decrementAndGet() == 0) {
-                                stampLivePhotoPair(files[0], files[1], id)
+                        when (mode) {
+                            // A：只留同名图片 + mp4，不写任何厂商私有数据
+                            LiveSynthMode.A -> MediaScannerConnection.scanFile(
+                                ctx, files.map { it.absolutePath }.toTypedArray(), null, null,
+                            )
+                            // B / C：三步顺序不能换：写文件尾私有段（仅 C，id 在这里定）
+                            // → 扫描入库 → 写媒体库字段。只登记本次这一对，不扫全目录。
+                            LiveSynthMode.B, LiveSynthMode.C -> {
+                                val id = nextLivePhotoId()
+                                if (mode == LiveSynthMode.C) LivePhotoSynth.appendVivoTail(files[0], id)
+                                val left = AtomicInteger(files.size)
+                                MediaScannerConnection.scanFile(
+                                    ctx, files.map { it.absolutePath }.toTypedArray(), null,
+                                ) { _, _ ->
+                                    if (left.decrementAndGet() == 0) {
+                                        stampLivePhotoPair(files[0], files[1], id)
+                                    }
+                                }
                             }
+                            LiveSynthMode.AUTO, LiveSynthMode.D -> {}
                         }
                         files.first()
                     }

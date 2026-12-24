@@ -1,0 +1,730 @@
+package com.ytdlp.android.ui
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.Cursor
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ytdlp.android.BuildConfig
+import com.ytdlp.android.engine.DeviceProfileStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val ALBUM_REL = "Pictures/水印工坊诊断"
+private const val DIAG_PREFIX = "sw_live_diag_"
+
+data class SampleChecks(
+    val badge: Boolean = false,
+    val play: Boolean = false,
+    val edit: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("liveBadge", badge)
+        put("canPlay", play)
+        put("canEdit", edit)
+    }
+}
+
+data class MediaRowReport(
+    val label: String,
+    val uri: String,
+    val allColumns: List<String>,
+    val related: Map<String, String>,
+)
+
+/** 诊断生成的一组测试样本：文件已经写进相册，等待用户在系统相册里确认能否识别。 */
+data class DiagSample(
+    val key: String,
+    val title: String,
+    val desc: String,
+    val files: List<String>,
+    val uris: List<Uri>,
+    val note: String,
+    val rows: List<MediaRowReport> = emptyList(),
+)
+
+data class DiagGeneration(
+    val samples: List<DiagSample>,
+    val allColumns: List<String>,
+)
+
+/**
+ * 实况策略诊断页（测试版本功能）。
+ *
+ * 除了生成四组候选样本、让系统相册做黑盒判定之外，还支持：
+ *  - 采集机型、ROM 属性、相册包名与版本、MediaStore 全部列；
+ *  - 选择一张目标品牌相机拍的原生实况图，解析其 XMP / 尾部标记 / 内嵌 MP4；
+ *  - 按「实况标识 / 可播放 / 可编辑」三维记录相册反馈；
+ *  - 导出 Markdown + JSON 结构化报告。
+ */
+@Composable
+fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var busy by remember { mutableStateOf(false) }
+    var samples by remember { mutableStateOf<List<DiagSample>>(emptyList()) }
+    var mediaColumns by remember { mutableStateOf<List<String>>(emptyList()) }
+    var checks by remember { mutableStateOf<Map<String, SampleChecks>>(emptyMap()) }
+    var nativeAnalysis by remember { mutableStateOf<NativeAnalysis?>(null) }
+    var status by remember { mutableStateOf("") }
+    val deviceInfo = remember { runCatching { LiveDiagAnalyzer.collectDeviceInfo(context) }.getOrElse { DiagDeviceInfo(emptyMap(), emptyList()) } }
+    val profile = remember { runCatching { DeviceProfileStore.get(context) }.getOrNull() }
+
+    val reportMd = remember(samples, checks, nativeAnalysis) {
+        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportMd(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns)
+    }
+    val reportJson = remember(samples, checks, nativeAnalysis) {
+        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportJson(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns)
+    }
+
+    val readPermission = if (Build.VERSION.SDK_INT >= 33) {
+        Manifest.permission.READ_MEDIA_IMAGES
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+
+    val startGeneration = {
+        busy = true
+        status = "正在生成测试样本并读取媒体库字段…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { generateSamples(context) }
+            }
+            result.onSuccess { gen ->
+                samples = gen.samples
+                mediaColumns = gen.allColumns
+                checks = emptyMap()
+                status = "已生成 ${gen.samples.count { it.uris.isNotEmpty() }} 组测试样本，请打开系统相册逐个查看。"
+            }.onFailure {
+                status = "生成失败：${it.message ?: it.javaClass.simpleName}"
+            }
+            busy = false
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // 即使拒绝读取权限，样本仍然能写入；只是媒体库字段读取会记录失败原因。
+        startGeneration()
+    }
+
+    val nativePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        status = "正在分析原生实况样本…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                LiveDiagAnalyzer.analyzeNative(context, uri)
+            }
+            nativeAnalysis = result
+            status = if (result.ok) "原生样本分析完成。" else "原生样本分析失败：${result.error}"
+            busy = false
+        }
+    }
+
+    val saveMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        saveTextToUri(context, uri, reportMd, "诊断报告已保存为 Markdown 文档。") { status = it }
+    }
+
+    val saveJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        saveTextToUri(context, uri, reportJson, "诊断报告已保存为 JSON 文档。") { status = it }
+    }
+
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Dim.screenPadding)
+            .padding(top = Dim.gapSm, bottom = 48.dp),
+        verticalArrangement = Arrangement.spacedBy(Dim.gapLg),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack, enabled = !busy) {
+                Text("返回", fontSize = Font.body, color = tone.accent)
+            }
+            Text(
+                "实况诊断",
+                style = MaterialTheme.typography.titleLarge,
+                color = tone.text,
+            )
+        }
+
+        Card {
+            FieldLabel("当前设备")
+            Spacer12()
+            Text(
+                "${Build.MANUFACTURER} / ${Build.BRAND} ${Build.MODEL}（${Build.DEVICE}）",
+                fontSize = Font.body,
+                fontWeight = FontWeight.Medium,
+                color = tone.text,
+            )
+            Spacer12()
+            Hint("Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
+            if (deviceInfo.romProps.isNotEmpty()) {
+                Spacer12()
+                Hint("ROM 属性：" + deviceInfo.romProps.entries.joinToString("；") { "${it.key}=${it.value}" })
+            }
+            if (deviceInfo.galleries.isNotEmpty()) {
+                Spacer12()
+                Hint("相册版本：" + deviceInfo.galleries.joinToString("；") {
+                    "${it.pkg} ${it.versionName} (${it.versionCode})"
+                })
+            }
+            Spacer12()
+            Hint("当前自动判断的保存方案：${profile?.summary ?: "未知"}")
+        }
+
+        Card {
+            FieldLabel("这个页面做什么")
+            Spacer12()
+            Hint(
+                "会在相册的「$ALBUM_REL」目录生成四组候选样本，用来判断这台手机的系统相册认哪种实况格式：\n" +
+                    "A：纯同名双文件（jpg + mp4）\n" +
+                    "B：同名双文件 + 尝试写 MediaStore 的 live_photo 字段\n" +
+                    "C：同名双文件 + vivo 尾段 + live_photo 字段（vivo / iQOO 方案）\n" +
+                    "D：单文件 Motion Photo（XMP + 末尾内嵌 MP4）\n\n" +
+                    "生成后请打开系统相册，逐个点开 A/B/C/D，分别确认：是否显示「动态照片 / 实况」标识、能否长按或点击播放动效、能否编辑/更换封面。回到这里按实际表现勾选，再导出报告。\n\n" +
+                    "另外可以选择一张该品牌相机拍的原生实况照片，本页只在本机解析它的 XMP、尾部标记和内嵌 MP4，不会自动上传。"
+            )
+        }
+
+        Card {
+            FieldLabel("原生实况样本分析（可选）")
+            Spacer12()
+            Hint("选择一张该手机自带相机拍的实况照片（如红米/OPPO/荣耀/华为/三星等），用来查看它真正的文件结构。")
+            Spacer12()
+            GhostButton(
+                text = if (nativeAnalysis == null) "选择原生实况照片" else "重新选择原生实况照片",
+                enabled = !busy,
+                onClick = {
+                    nativePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            nativeAnalysis?.let { analysis ->
+                Spacer12()
+                SelectionContainer {
+                    Text(
+                        analysis.toMarkdown(),
+                        fontSize = Font.hint,
+                        lineHeight = 18.sp,
+                        color = if (analysis.ok) tone.textMuted else tone.danger,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        Card {
+            FieldLabel("测试样本")
+            Spacer12()
+            if (samples.isEmpty()) {
+                Hint("还没有生成测试样本。点下方按钮生成后再去系统相册查看。")
+            } else {
+                samples.forEach { s ->
+                    val c = checks[s.key] ?: SampleChecks()
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Text(
+                            s.title,
+                            fontSize = Font.body,
+                            fontWeight = FontWeight.Medium,
+                            color = tone.text,
+                        )
+                        Text(s.desc, fontSize = Font.hint, color = tone.textMuted)
+                        Text(
+                            "写入：${s.note}",
+                            fontSize = Font.hint,
+                            color = if (s.note.startsWith("失败")) tone.danger else tone.textMuted,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CheckRow("实况标识", c.badge) {
+                                checks = checks + (s.key to c.copy(badge = it))
+                            }
+                            CheckRow("可播放", c.play) {
+                                checks = checks + (s.key to c.copy(play = it))
+                            }
+                            CheckRow("可编辑", c.edit) {
+                                checks = checks + (s.key to c.copy(edit = it))
+                            }
+                        }
+                    }
+                }
+                Spacer12()
+                Hint("按系统相册里的实际表现勾选：有「动态照片 / 实况」标识、长按或点击能播放、能编辑封面，分别对应三项。")
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(Dim.gapSm)) {
+            PrimaryButton(
+                text = if (busy) "处理中…" else "生成测试样本并读取媒体库字段",
+                enabled = !busy,
+                onClick = {
+                    val granted = context.checkSelfPermission(readPermission) == PackageManager.PERMISSION_GRANTED
+                    if (granted) startGeneration() else permissionLauncher.launch(readPermission)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                text = "复制诊断报告",
+                enabled = reportMd.isNotBlank() && !busy,
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("实况诊断报告", reportMd))
+                    status = "诊断报告已复制到剪贴板。"
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                text = "分享诊断报告",
+                enabled = reportMd.isNotBlank() && !busy,
+                onClick = {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "水印工坊实况诊断报告")
+                        putExtra(Intent.EXTRA_TEXT, reportMd)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(intent, "分享诊断报告"))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                text = "保存为 MD 文档",
+                enabled = reportMd.isNotBlank() && !busy,
+                onClick = { saveMarkdownLauncher.launch(baseReportFileName("md")) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                text = "保存为 JSON 文档",
+                enabled = reportJson.isNotBlank() && !busy,
+                onClick = { saveJsonLauncher.launch(baseReportFileName("json")) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            GhostButton(
+                text = "清理测试文件",
+                enabled = !busy,
+                danger = true,
+                onClick = {
+                    busy = true
+                    status = "正在清理…"
+                    scope.launch {
+                        val removed = withContext(Dispatchers.IO) {
+                            runCatching { cleanupDiagnosticFiles(context) }.getOrDefault(-1)
+                        }
+                        samples = emptyList()
+                        checks = emptyMap()
+                        mediaColumns = emptyList()
+                        status = if (removed >= 0) {
+                            "已清理诊断测试文件（$removed 项）。"
+                        } else {
+                            "清理失败，请到系统相册手动删除「水印工坊诊断」目录。"
+                        }
+                        busy = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (status.isNotBlank()) {
+            Text(status, fontSize = Font.hint, color = tone.accent)
+        }
+
+        if (reportMd.isNotBlank()) {
+            Card {
+                FieldLabel("诊断报告预览")
+                Spacer12()
+                SelectionContainer {
+                    Text(
+                        reportMd,
+                        fontSize = Font.hint,
+                        lineHeight = 18.sp,
+                        color = tone.textMuted,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 8.dp)) {
+        Checkbox(checked = checked, onCheckedChange = onChange)
+        Text(label, fontSize = Font.hint, color = tone.textMuted)
+    }
+}
+
+private fun saveTextToUri(ctx: Context, uri: Uri, text: String, okMsg: String, onStatus: (String) -> Unit) {
+    val ok = runCatching {
+        ctx.contentResolver.openOutputStream(uri)?.use { out -> out.write(text.toByteArray(Charsets.UTF_8)) }
+            ?: error("无法打开输出文件")
+    }.isSuccess
+    onStatus(if (ok) okMsg else "保存失败，请重试。")
+}
+
+private fun baseReportFileName(ext: String): String {
+    val brand = Build.BRAND.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val model = Build.MODEL.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    return "水印工坊实况诊断报告_${brand}_${model}_$ts.$ext"
+}
+
+// ==================== 样本生成与媒体库探测 ====================
+
+private fun generateSamples(ctx: Context): DiagGeneration {
+    check(Build.VERSION.SDK_INT >= 29) { "诊断样本写入需要 Android 10 及以上" }
+    val runId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    val work = File(ctx.cacheDir, "live_diag_work").apply {
+        deleteRecursively()
+        mkdirs()
+    }
+    try {
+        val baseJpg = File(work, "sample.jpg")
+        val baseMp4 = File(work, "sample.mp4")
+        copyAsset(ctx, "live_diag/sample.jpg", baseJpg)
+        copyAsset(ctx, "live_diag/sample.mp4", baseMp4)
+
+        runCatching { cleanupDiagnosticFiles(ctx) }
+
+        val prefix = "$DIAG_PREFIX${runId}_"
+        val out = mutableListOf<DiagSample>()
+
+        // A. 纯同名双文件，不写任何厂商字段
+        out += runCatching {
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.jpg", "image/jpeg", baseJpg)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.mp4", "video/mp4", baseMp4)
+            DiagSample(
+                "A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段",
+                listOf("${prefix}A_pair.jpg", "${prefix}A_pair.mp4"), listOf(img, vid), "已写入相册",
+            )
+        }.getOrElse { e -> DiagSample("A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段", emptyList(), emptyList(), failNote(e)) }
+
+        // B. 同名双文件 + 尝试写 live_photo 字段
+        out += runCatching {
+            val stamp = liveStamp(1)
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.jpg", "image/jpeg", baseJpg)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.mp4", "video/mp4", baseMp4)
+            val r1 = trySetLivePhoto(ctx, img, stamp)
+            val r2 = trySetLivePhoto(ctx, vid, stamp)
+            DiagSample(
+                "B", "B · 同名双文件 + live_photo 字段", "尝试写系统媒体库的 live_photo 字段；无此列会标注不可用",
+                listOf("${prefix}B_field.jpg", "${prefix}B_field.mp4"), listOf(img, vid),
+                "live_photo 图片=$r1；视频=$r2",
+            )
+        }.getOrElse { e -> DiagSample("B", "B · 同名双文件 + live_photo 字段", "尝试写系统媒体库的 live_photo 字段；无此列会标注不可用", emptyList(), emptyList(), failNote(e)) }
+
+        // C. 同名双文件 + vivo 尾段 + live_photo 字段
+        out += runCatching {
+            val stamp = liveStamp(2)
+            val cJpg = File(work, "C_vivo.jpg")
+            baseJpg.copyTo(cJpg, overwrite = true)
+            LivePhotoSynth.appendVivoTail(cJpg, stamp)
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.jpg", "image/jpeg", cJpg)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.mp4", "video/mp4", baseMp4)
+            val r1 = trySetLivePhoto(ctx, img, stamp)
+            val r2 = trySetLivePhoto(ctx, vid, stamp)
+            DiagSample(
+                "C", "C · 同名双文件 + vivo 尾段 + live_photo", "vivo / iQOO 当前方案",
+                listOf("${prefix}C_vivo.jpg", "${prefix}C_vivo.mp4"), listOf(img, vid),
+                "已追加 vivo 尾段；live_photo 图片=$r1；视频=$r2",
+            )
+        }.getOrElse { e -> DiagSample("C", "C · 同名双文件 + vivo 尾段 + live_photo", "vivo / iQOO 当前方案", emptyList(), emptyList(), failNote(e)) }
+
+        // D. 单文件 Motion Photo（XMP + 末尾内嵌 MP4）
+        out += runCatching {
+            val dFile = File(work, "D_motion.jpg")
+            LivePhotoSynth.embed(baseJpg, baseMp4, dFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}D_motion.jpg", "image/jpeg", dFile)
+            DiagSample(
+                "D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）",
+                listOf("${prefix}D_motion.jpg"), listOf(uri), "已写入相册（单文件）",
+            )
+        }.getOrElse { e -> DiagSample("D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）", emptyList(), emptyList(), failNote(e)) }
+
+        var allColumns: List<String> = emptyList()
+        val withRows = out.map { s ->
+            val rows = s.uris.mapIndexed { index, uri ->
+                val label = if (s.uris.size > 1) (if (index == 0) "图片" else "视频") else "媒体项"
+                val row = queryMediaRow(ctx, label, uri)
+                if (allColumns.isEmpty() && row.allColumns.isNotEmpty()) allColumns = row.allColumns
+                row
+            }
+            s.copy(rows = rows)
+        }
+        return DiagGeneration(withRows, allColumns)
+    } finally {
+        runCatching { work.deleteRecursively() }
+    }
+}
+
+private fun copyAsset(ctx: Context, path: String, dst: File) {
+    ctx.assets.open(path).use { input ->
+        dst.outputStream().use { output -> input.copyTo(output) }
+    }
+}
+
+private fun insertMedia(
+    ctx: Context, collection: Uri, displayName: String, mime: String, src: File,
+): Uri {
+    val resolver = ctx.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, ALBUM_REL)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(collection, values) ?: throw IOException("媒体库插入失败：$displayName")
+    try {
+        resolver.openOutputStream(uri)?.use { out ->
+            src.inputStream().use { input -> input.copyTo(out) }
+        } ?: throw IOException("打不开输出流：$displayName")
+        resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+    } catch (e: Exception) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw e
+    }
+    return uri
+}
+
+private fun liveStamp(offset: Long): String =
+    "${System.currentTimeMillis() + offset}000000000000000"
+
+private fun failNote(e: Throwable): String =
+    "失败(${e.javaClass.simpleName}: ${e.message ?: "无详细信息"})"
+
+private fun trySetLivePhoto(ctx: Context, uri: Uri, stamp: String): String {
+    return try {
+        val exists = ctx.contentResolver.query(uri, arrayOf("live_photo"), null, null, null)?.use { true } ?: false
+        if (!exists) return "列不可用"
+        val n = ctx.contentResolver.update(uri, ContentValues().apply { put("live_photo", stamp) }, null, null)
+        "写入 $n 行"
+    } catch (e: Exception) {
+        "失败(${e.javaClass.simpleName}: ${e.message ?: "无详细信息"})"
+    }
+}
+
+private fun cleanupDiagnosticFiles(ctx: Context): Int {
+    var removed = 0
+    val resolver = ctx.contentResolver
+    val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+    for (col in collections) {
+        val n = resolver.delete(col, "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?", arrayOf("$DIAG_PREFIX%"))
+        removed += n.coerceAtLeast(0)
+    }
+    return removed
+}
+
+private fun queryMediaRow(ctx: Context, label: String, uri: Uri): MediaRowReport {
+    return runCatching {
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val all = c.columnNames.toList()
+            val relatedRegex = Regex(
+                "live|motion|micro|xmp|oem|dynamic|paired|relative_path|display_name|_size|width|height|mime|date|owner",
+                RegexOption.IGNORE_CASE,
+            )
+            val related = linkedMapOf<String, String>()
+            if (c.moveToFirst()) {
+                all.filter { relatedRegex.containsMatchIn(it) }.forEach { name ->
+                    val idx = c.getColumnIndex(name)
+                    if (idx >= 0) {
+                        related[name] = when (c.getType(idx)) {
+                            Cursor.FIELD_TYPE_NULL -> "null"
+                            Cursor.FIELD_TYPE_BLOB -> "<blob:${c.getBlob(idx)?.size ?: 0}B>"
+                            else -> runCatching { c.getString(idx) }.getOrNull() ?: "?"
+                        }
+                    }
+                }
+            }
+            MediaRowReport(label, uri.toString(), all, related)
+        } ?: MediaRowReport(label, uri.toString(), emptyList(), mapOf("error" to "查询返回空"))
+    }.getOrElse { e ->
+        MediaRowReport(label, uri.toString(), emptyList(), mapOf("error" to "${e.javaClass.simpleName}: ${e.message ?: "无详细信息"}"))
+    }
+}
+
+// ==================== 报告 ====================
+
+private fun suggestionFor(checks: Map<String, SampleChecks>): String {
+    val badges = checks.filterValues { it.badge }.keys
+    return when {
+        "C" in badges -> "VIVO_DUAL（vivo 尾段 + live_photo 字段）"
+        "D" in badges && "A" !in badges -> "MOTION_PHOTO（单文件 Motion Photo）"
+        "A" in badges -> "SAME_NAME_PAIR（同名双文件）"
+        else -> "未确认（没有任何候选被勾选实况标识）"
+    }
+}
+
+private fun buildReportMd(
+    ctx: Context,
+    device: DiagDeviceInfo,
+    samples: List<DiagSample>,
+    checks: Map<String, SampleChecks>,
+    native: NativeAnalysis?,
+    mediaColumns: List<String>,
+): String {
+    val sb = StringBuilder()
+    sb.appendLine("水印工坊 实况策略诊断报告")
+    sb.appendLine("报告版本: 2")
+    sb.appendLine("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
+    sb.appendLine("应用: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+    sb.appendLine("厂商/品牌/型号/设备: ${Build.MANUFACTURER} / ${Build.BRAND} / ${Build.MODEL} / ${Build.DEVICE}")
+    sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+    sb.appendLine("Build.DISPLAY: ${Build.DISPLAY}")
+    sb.appendLine("Build.VERSION.INCREMENTAL: ${Build.VERSION.INCREMENTAL}")
+    sb.appendLine("ROM 属性:")
+    device.romProps.forEach { (k, v) -> sb.appendLine("  $k = $v") }
+    sb.appendLine("已安装相册:")
+    if (device.galleries.isEmpty()) sb.appendLine("  （未匹配到常见相册包）")
+    device.galleries.forEach { sb.appendLine("  ${it.pkg}: versionName=${it.versionName}, versionCode=${it.versionCode}") }
+    sb.appendLine("当前自动策略: ${runCatching { DeviceProfileStore.get(ctx).summary }.getOrDefault("未知")}")
+    sb.appendLine("MediaStore 全部列(${mediaColumns.size}): ${mediaColumns.joinToString(",")}")
+    sb.appendLine("测试样本目录: $ALBUM_REL")
+    if (native != null) {
+        sb.appendLine()
+        sb.appendLine("[原生样本分析]")
+        native.toMarkdown().lines().forEach { sb.appendLine("  $it") }
+    }
+    sb.appendLine()
+    sb.appendLine("测试样本:")
+    samples.forEach { s ->
+        val c = checks[s.key] ?: SampleChecks()
+        sb.appendLine("  ${s.key}: ${s.title}")
+        sb.appendLine("     说明: ${s.desc}")
+        sb.appendLine("     写入: ${s.note}")
+        sb.appendLine("     文件: ${s.files.joinToString(", ").ifEmpty { "-" }}")
+        sb.appendLine("     相册反馈: 实况标识=${yn(c.badge)}, 可播放=${yn(c.play)}, 可编辑=${yn(c.edit)}")
+        s.rows.forEach { row ->
+            sb.appendLine("     ${row.label} 媒体库(${row.uri.substringAfterLast("/")}): ${row.related.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
+        }
+    }
+    sb.appendLine()
+    sb.appendLine("推断结论: ${suggestionFor(checks)}")
+    return sb.toString().trimEnd()
+}
+
+private fun yn(v: Boolean) = if (v) "是" else "否"
+
+private fun buildReportJson(
+    ctx: Context,
+    device: DiagDeviceInfo,
+    samples: List<DiagSample>,
+    checks: Map<String, SampleChecks>,
+    native: NativeAnalysis?,
+    mediaColumns: List<String>,
+): String {
+    val root = JSONObject()
+    root.put("schemaVersion", 2)
+    root.put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date()))
+    root.put("appVersionName", BuildConfig.VERSION_NAME)
+    root.put("appVersionCode", BuildConfig.VERSION_CODE)
+    root.put("device", JSONObject().apply {
+        put("manufacturer", Build.MANUFACTURER)
+        put("brand", Build.BRAND)
+        put("model", Build.MODEL)
+        put("device", Build.DEVICE)
+        put("androidRelease", Build.VERSION.RELEASE)
+        put("sdkInt", Build.VERSION.SDK_INT)
+        put("display", Build.DISPLAY)
+        put("incremental", Build.VERSION.INCREMENTAL)
+    })
+    root.put("romProps", JSONObject().apply { device.romProps.forEach { (k, v) -> put(k, v) } })
+    root.put("galleries", JSONArray().apply {
+        device.galleries.forEach { g ->
+            put(JSONObject().apply {
+                put("package", g.pkg)
+                put("versionName", g.versionName)
+                put("versionCode", g.versionCode)
+            })
+        }
+    })
+    root.put("autoStrategy", profileSummary(ctx))
+    root.put("mediaStoreColumns", JSONArray(mediaColumns))
+    root.put("nativeSample", native?.toJson() ?: JSONObject.NULL)
+    root.put("samples", JSONArray().apply {
+        samples.forEach { s ->
+            val c = checks[s.key] ?: SampleChecks()
+            put(JSONObject().apply {
+                put("key", s.key)
+                put("title", s.title)
+                put("desc", s.desc)
+                put("writeNote", s.note)
+                put("files", JSONArray(s.files))
+                put("checks", c.toJson())
+                put("mediaRows", JSONArray().apply {
+                    s.rows.forEach { row ->
+                        put(JSONObject().apply {
+                            put("label", row.label)
+                            put("uri", row.uri)
+                            put("related", JSONObject().apply { row.related.forEach { (k, v) -> put(k, v) } })
+                        })
+                    }
+                })
+            })
+        }
+    })
+    root.put("suggestion", suggestionFor(checks))
+    return root.toString(2)
+}
+
+private fun profileSummary(ctx: Context): String =
+    runCatching { DeviceProfileStore.get(ctx).summary }.getOrDefault("未知")

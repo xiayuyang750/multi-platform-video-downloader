@@ -1,6 +1,7 @@
 package com.ytdlp.android.ui
 
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,6 +68,8 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     // 用 ArrayList 而不是 listOf()：rememberSaveable 要把值塞进 Bundle，
     // ArrayList 是明确可序列化的类型，而 listOf() 的实现类不一定能被保存。
     var images by rememberSaveable { mutableStateOf(ArrayList<Uri>()) }
+    var document by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var documentName by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var done by remember { mutableStateOf(false) }
@@ -83,6 +86,25 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             if (!merged.contains(u)) merged.add(u)
         }
         images = merged
+    }
+
+    // 文档选择器：不限定扩展名，md / txt / log 等都可以；大小由发送端检查
+    val pickDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        document = uri
+        var name = "已选文档"
+        runCatching {
+            context.contentResolver.query(
+                uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { name = it }
+                }
+            }
+        }
+        documentName = name
     }
 
     Column(modifier.fillMaxSize()) {
@@ -136,8 +158,9 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     modifier = Modifier.fillMaxWidth().height(160.dp),
                     placeholder = {
                         Text(
-                            "报错的话：哪个平台、哪个链接、报了什么错？\n" +
-                                "有想法的话：想加什么功能、哪里不好用，也直接说。",
+                            "报错的话：哪个品牌（例如 OPPO 手机）、哪个平台（例如抖音）、" +
+                                "哪个链接、报了什么错？\n" +
+                                "功能建议：希望新增什么功能，或哪里使用不便，请直接说明。",
                             fontSize = Font.body,
                         )
                     },
@@ -219,6 +242,44 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 )
             }
 
+            // ---- 文档（选填）----
+            Card {
+                FieldLabel("文档（选填）")
+                Spacer12()
+                if (document == null) {
+                    GhostButton(
+                        text = "选择文档",
+                        onClick = { pickDocument.launch(arrayOf("*/*")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Dim.gap),
+                    ) {
+                        Text(
+                            documentName.ifBlank { "已选文档" },
+                            modifier = Modifier.weight(1f),
+                            fontSize = Font.body,
+                            color = tone.text,
+                        )
+                        GhostButton(
+                            text = "移除",
+                            onClick = {
+                                document = null
+                                documentName = ""
+                            },
+                        )
+                    }
+                }
+                Spacer12()
+                Hint(
+                    "可附上实况诊断报告（.md / .json）或其他文本、日志文档，最大 " +
+                        "${FeedbackSender.MAX_DOCUMENT_BYTES / (1024 * 1024)}MB。"
+                )
+            }
+
             // ---- 联系方式（选填）----
             Card {
                 FieldLabel("联系方式（选填）")
@@ -240,8 +301,6 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         cursorColor = tone.accent,
                     ),
                 )
-                Spacer12()
-                Hint("填了才能回复你。不想留也完全可以，反馈照样收得到。")
             }
 
             // ---- 提交 ----
@@ -271,6 +330,7 @@ fun FeedbackScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                                     message = message.trim(),
                                     contact = contact.trim(),
                                     images = images,
+                                    document = document,
                                 )
                             }.getOrElse {
                                 FeedbackSender.Result.Failed(

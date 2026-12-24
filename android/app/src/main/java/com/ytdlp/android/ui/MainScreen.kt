@@ -1,6 +1,8 @@
 package com.ytdlp.android.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -48,12 +50,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +67,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ytdlp.android.engine.Download
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 /** 五个页签。用 enum 而不是下标，免得以后插页面时对不上号。 */
 private enum class Tab(val label: String, val icon: ImageVector) {
@@ -196,6 +203,20 @@ fun MainScreen(vm: AppViewModel) {
 }
 
 /**
+ * 下载完成提示条里显示什么文件名。
+ *
+ * 图集 / 实况图的产物是一个目录，state.path 是目录路径（可能是 /sdcard/Download），
+ * 直接取最后一段只会显示「Download」。所以优先用本次实际写出的文件：
+ * 同名配对的实况图片 + mp4 视作一项，多张图集则显示「第一张 等 N 个文件」。
+ */
+private fun savedFileName(state: Download): String {
+    val names = state.files.map { it.substringAfterLast('/') }.filter { it.isNotBlank() }
+    if (names.isEmpty()) return state.path.substringAfterLast('/')
+    val stems = names.map { it.substringBeforeLast('.', it) }.distinct()
+    return if (stems.size > 1) "${names.first()} 等 ${stems.size} 个文件" else names.first()
+}
+
+/**
  * 底部下载进度条，对应网页端的 .dl-bar。
  *
  * 三种形态：
@@ -203,12 +224,61 @@ fun MainScreen(vm: AppViewModel) {
  *   - 还没拿到百分比（解析、建连阶段）：不确定态，条闪动 ——
  *     否则空条看起来像卡死
  *   - 完成 / 出错：显示结果，右侧给个关闭按钮让它消失
+ *
+ * 完成态改为轻量提示：下载完成后先完整停留 500ms 让用户看清完成状态与文件名，
+ * 再从 1.0 到 0.0 匀速淡出整整 2000ms 并同步收起高度，平滑消失；这两段只从
+ * 「下载完成」状态开始计时，不包含下载过程。出错仍保持常驻，由用户手动关闭。
+ * 动画只围绕完成态，新任务到来时（isDone 变回 false）旧动画自动取消、恢复常态显示。
  */
 @Composable
 private fun DownloadBar(state: Download, onDismiss: () -> Unit) {
     val visible = state.active || state.isDone || state.isError
+    val alpha = remember { Animatable(1f) }
+
+    LaunchedEffect(state.isDone) {
+        if (state.isDone) {
+            // 先保证完成态完整绘制出一帧，再停留 500ms，之后才开始 2000ms 的淡出；
+            // 避免完成与消失挤在同一帧里，也留出缓冲让用户明确感知下载完成
+            alpha.snapTo(1f)
+            withFrameNanos { }
+            delay(500)
+            alpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 2000, easing = LinearEasing),
+            )
+            onDismiss()
+        } else {
+            alpha.snapTo(1f)
+        }
+    }
+
     if (!visible) return
 
+    Box(
+        Modifier
+            .fillMaxWidth()
+            // 外层负责淡出与裁剪，内层按当前透明度同步收高度，避免淡出结束后内容区突然跳一下
+            .graphicsLayer {
+                this.alpha = alpha.value
+                clip = true
+            }
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                // 前 80% 的时间里保持完整高度，只让整条均匀变淡；最后 20%（已经快看不见了）
+                // 再收起高度，避免文件名和进度条提前被裁掉
+                val collapse = (alpha.value / 0.2f).coerceIn(0f, 1f)
+                val height = (placeable.height * collapse).roundToInt()
+                layout(placeable.width, height) {
+                    placeable.place(0, 0)
+                }
+            }
+    ) {
+        DownloadBarContent(state, onDismiss)
+    }
+}
+
+@Composable
+private fun DownloadBarContent(state: Download, onDismiss: () -> Unit) {
     // 进行中铺品牌渐变（这是全应用最显眼的「标识位」），出错换 danger 纯色 ——
     // 失败不该长成品牌的样子，红得干脆才对
     val fill = if (state.isError) Modifier.background(tone.danger) else Modifier.background(brandBrush)
@@ -247,7 +317,7 @@ private fun DownloadBar(state: Download, onDismiss: () -> Unit) {
                 // 进行中给速度与剩余时间
                 val detail = when {
                     state.isError -> state.message.lineSequence().firstOrNull().orEmpty()
-                    state.isDone -> state.path.substringAfterLast('/')
+                    state.isDone -> savedFileName(state)
                     state.active -> listOfNotNull(
                         percentLabel(state.percent).takeIf { it.isNotBlank() },
                         formatSpeed(state.speed).takeIf { it.isNotBlank() },

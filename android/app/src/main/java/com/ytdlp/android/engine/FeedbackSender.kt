@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.Base64
 import com.ytdlp.android.BuildConfig
 import org.json.JSONObject
@@ -60,9 +61,17 @@ object FeedbackSender {
     /** 问题描述的字数上限，界面上也用它做提示。 */
     const val MAX_MESSAGE_CHARS = 1000
 
+    /** 附带文档的大小上限；企业微信文件接口上限 20MB，这里取 5MB 留余量。 */
+    const val MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
+
     sealed interface Result {
         data object Sent : Result
         data class Failed(val reason: String) : Result
+    }
+
+    private sealed interface UploadResult {
+        data class Ok(val mediaId: String) : UploadResult
+        data class Failed(val reason: String) : UploadResult
     }
 
     /**
@@ -79,6 +88,7 @@ object FeedbackSender {
         message: String,
         contact: String,
         images: List<Uri>,
+        document: Uri? = null,
     ): Result {
         if (WEBHOOK_KEY.isBlank()) {
             return Result.Failed("反馈通道还没配置好，请先联系开发者。")
@@ -90,10 +100,15 @@ object FeedbackSender {
         val textResult = post(
             JSONObject().apply {
                 put("msgtype", "markdown")
-                put("markdown", JSONObject().put("content", composeMarkdown(message, contact)))
+                put("markdown", JSONObject().put("content", composeMarkdown(context, message, contact)))
             }
         )
         if (textResult is Result.Failed) return textResult
+
+        if (document != null) {
+            val docResult = sendDocument(context, document)
+            if (docResult is Result.Failed) return docResult
+        }
 
         for (uri in images.take(MAX_IMAGES)) {
             val bytes = readCompressed(context, uri)
@@ -121,12 +136,17 @@ object FeedbackSender {
      * 固定带上机型和版本：排查问题时这两项最有用，而用户基本不会主动写，
      * 与其在界面上加一堆选填框，不如自动带上。
      */
-    private fun composeMarkdown(message: String, contact: String): String {
+    private fun composeMarkdown(context: Context, message: String, contact: String): String {
+        val strategy = runCatching {
+            DeviceProfileStore.get(context).summary
+        }.getOrDefault("未知")
         val header = buildString {
             append("**收到一条用户反馈**\n")
-            append("> 机型：${Build.MANUFACTURER} ${Build.MODEL}\n")
+            append("> 品牌：${Build.BRAND}\n")
+            append("> 机型：${Build.MANUFACTURER} ${Build.MODEL}（${Build.DEVICE}）\n")
             append("> 系统：Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）\n")
             append("> 应用：v${BuildConfig.VERSION_NAME}\n")
+            append("> 实况策略：$strategy\n")
             append("> 联系：${contact.ifBlank { "未填写" }}\n\n")
         }
         // markdown 消息整体上限 4096 字节。头信息占掉一部分，正文按剩余空间截断 ——
@@ -146,6 +166,106 @@ object FeedbackSender {
             sb.append(ch)
         }
         return text
+    }
+
+    /** 上传并发送一份文档（企业微信先 upload_media 拿 media_id，再发 file 消息）。 */
+    private fun sendDocument(context: Context, uri: Uri): Result {
+        val resolver = context.contentResolver
+        var filename = "反馈文档"
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                }
+            }
+        }
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+
+        val out = ByteArrayOutputStream()
+        val input = resolver.openInputStream(uri) ?: return Result.Failed("选择的文档读不出来，请重新选择。")
+        try {
+            input.use {
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = it.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > MAX_DOCUMENT_BYTES) {
+                        return Result.Failed("文档太大了，请选择不超过 5MB 的文件。")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        } catch (e: Exception) {
+            return Result.Failed("读取文档失败（${e.javaClass.simpleName}），请重新选择。")
+        }
+        val bytes = out.toByteArray()
+        if (bytes.isEmpty()) return Result.Failed("选择的文档是空文件。")
+
+        return when (val up = uploadFile(filename, bytes, mime)) {
+            is UploadResult.Failed -> Result.Failed(up.reason)
+            is UploadResult.Ok -> post(
+                JSONObject().apply {
+                    put("msgtype", "file")
+                    put("file", JSONObject().put("media_id", up.mediaId))
+                }
+            )
+        }
+    }
+
+    private fun uploadFile(filename: String, bytes: ByteArray, mime: String): UploadResult {
+        val boundary = "----YtdlpBoundary${System.currentTimeMillis()}"
+        val safeName = filename.replace("\"", "_")
+        val head = buildString {
+            append("--").append(boundary).append("\r\n")
+            append("Content-Disposition: form-data; name=\"media\"; filename=\"")
+                .append(safeName).append("\"; filelength=").append(bytes.size).append("\r\n")
+            append("Content-Type: ").append(mime.ifBlank { "application/octet-stream" }).append("\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+        val tail = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+        val body = ByteArrayOutputStream().apply {
+            write(head)
+            write(bytes)
+            write(tail)
+        }.toByteArray()
+
+        val url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key=$WEBHOOK_KEY&type=file"
+        val conn = try {
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                setFixedLengthStreamingMode(body.size)
+            }
+        } catch (e: Exception) {
+            return UploadResult.Failed("反馈文档上传地址无效（${e.javaClass.simpleName}）。")
+        }
+
+        return try {
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            val resp = (if (code == 200) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (code != 200) {
+                UploadResult.Failed("文档上传失败（HTTP $code），请检查网络后重试。")
+            } else {
+                val json = runCatching { JSONObject(resp) }.getOrNull()
+                val errcode = json?.optInt("errcode", 0) ?: 0
+                val mediaId = json?.optString("media_id").orEmpty()
+                when {
+                    errcode != 0 -> UploadResult.Failed(
+                        explain(errcode, json?.optString("errmsg").orEmpty())
+                    )
+                    mediaId.isBlank() -> UploadResult.Failed("文档上传返回异常，请重试。")
+                    else -> UploadResult.Ok(mediaId)
+                }
+            }
+        } catch (e: Exception) {
+            UploadResult.Failed("上传文档失败（${e.javaClass.simpleName}），请检查网络后重试。")
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**
