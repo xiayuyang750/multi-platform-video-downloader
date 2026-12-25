@@ -1197,7 +1197,15 @@ ERROR_HINTS = [
     ),
     (
         "Unsupported URL",
-        "不支持这种链接。",
+        "不支持这种链接。请确认粘贴的是单条视频 / 帖子链接，而不是个人主页、合集、播放列表或首页。",
+    ),
+    (
+        "There is no video in this post",
+        "这条帖子是纯图片（没有视频轨），当前版本只支持下载视频作品。",
+    ),
+    (
+        "No video formats found",
+        "这条内容没有可下载的视频格式：可能是图文 / 图集 / 多图混排，或需要登录态的受限内容。",
     ),
     (
         "Unable to extract",
@@ -1206,10 +1214,11 @@ ERROR_HINTS = [
     # ---- 下面几条是实测各平台失败后补的，都是用户真实会撞到的 ----
     (
         "Unexpected response from webpage request",
-        "TikTok 拒绝了这次请求。常见原因有三种：\n"
-        "① 该视频有地区限制（需要对应地区的网络节点）；\n"
-        "② TikTok 要求登录态，可到「设置」导入 Cookie 后重试；\n"
-        "③ 站点改版，当前内置的解析引擎还处理不了。",
+        "TikTok 拒绝了这次请求（Unexpected response）。常见原因：\n"
+        "① 没有导入登录态 Cookie，或 Cookie 已失效；\n"
+        "② 当前网络节点被地区限制；\n"
+        "③ 站点风控 / 改版。\n"
+        "先到「设置 → Cookie 文件」导入已登录 tiktok.com 的 Cookie，再换对应地区节点重试。",
     ),
     (
         "empty media response",
@@ -1226,20 +1235,24 @@ ERROR_HINTS = [
         "该站点可能改版了，当前内置的解析引擎还处理不了。\n"
         "可以先试试其他方式打开原视频，或等应用更新。",
     ),
-    (
-        "Unsupported URL",
-        "不支持这种链接。请确认粘贴的是单条视频的分享链接，而不是主页或合集。",
-    ),
 ]
 
 
-def _brief(text: str, limit: int = 200) -> str:
-    """把 yt-dlp 的多行英文报错压成一行并截断。
+def _brief(text: str, limit: int = 500) -> str:
+    """把 yt-dlp 的多行英文报错压成一行，并清掉它固定的「请去 GitHub 提单」尾巴。
 
-    界面空间有限：原始报错只是留给排查用的线索，不需要全文。
-    不压的话会出现「一个报错占满整屏、用户还看不懂」的情况。
+    之前固定截 200 字符，实测把关键信息后面的链接截成「…」，用户反馈看不懂也
+    不完整。yt-dlp 每条非预期错误都会拼接同一段 report issue / 确认最新版的
+    模板文案，对用户没有价值；剥掉它之后常见错误都能完整展示，只有极长错误
+    才在 500 字符处兜底截断。
     """
     one_line = " ".join((text or "").split())
+    low = one_line.lower()
+    for marker in ("please report this issue on", "confirm you are on the latest version"):
+        idx = low.find(marker)
+        if idx > 0:
+            one_line = one_line[:idx].rstrip(" ;,.")
+            low = one_line.lower()
     return one_line[:limit] + "…" if len(one_line) > limit else one_line
 
 
@@ -1263,6 +1276,15 @@ PLATFORM_ERROR_HINTS = {
         "timed out": "连不上 X。境外站点需要代理，请检查网络。",
     },
     "Instagram": {
+        # 纯图片帖与多图轮播都没有可下载的视频轨，跟 Cookie 无关；
+        # 以前会被通用报错兜底成「解析失败」再补一句「没导入 Cookie」，完全误导。
+        "There is no video in this post":
+            "这是纯图片帖子（没有视频轨）。当前版本的 Instagram 解析只支持单条视频帖、"
+            "Reels 与 IGTV，暂不支持图片 / 图集 / 多图轮播；导入 Cookie 也不会改变这一点。",
+        "No video formats found":
+            "这条 Instagram 帖子没有可下载的视频格式：通常是纯图片 / 图集 / 多图轮播，"
+            "当前版本只支持单条视频帖、Reels 与 IGTV。如果确认是视频帖，"
+            "再检查 Cookie 是否已导入或已过期。",
         "empty media response": "Instagram 需要登录。请到「设置」导入 Cookie"
                                 "（导出前确保浏览器里已登录 Instagram）。",
         "login required": "Instagram 需要登录，请到「设置」导入 Cookie。",
@@ -1270,15 +1292,24 @@ PLATFORM_ERROR_HINTS = {
         "timed out": "连不上 Instagram。境外站点需要代理，请检查网络。",
     },
     "TikTok": {
-        "Unexpected response": "TikTok 拒绝了这次请求。常见原因："
-                               "① 视频有地区限制，需要对应地区的网络节点；"
-                               "② 需要登录态，可导入 Cookie 后重试。",
+        "Unexpected response": "TikTok 拒绝了这次请求（Unexpected response）。常见原因："
+                               "① 未导入登录 Cookie 或 Cookie 已失效；"
+                               "② 当前节点被地区限制；③ 站点风控 / 改版。"
+                               "请先导入已登录 tiktok.com 的 Cookie，再换对应地区节点重试。",
         "403": "TikTok 对部分地区限制访问，换一个网络节点试试。",
         "timed out": "连不上 TikTok。境外站点需要代理，请检查网络。",
     },
     "YouTube": {
-        "Sign in to confirm": "YouTube 要求登录确认年龄。可以导入 Cookie，"
-                              "但注意：实测给 YouTube 带 Cookie 会把画质从 1080p 降到 360p。",
+        # 必须先匹配「不是机器人」，否则会被下面的 Sign in to confirm 年龄提示抢走。
+        # 实测两者在没带登录态时都会出现，但含义完全不同。
+        "Sign in to confirm you're not a bot":
+            "YouTube 要求完成「不是机器人」验证（不是年龄限制）。常见原因是当前网络出口"
+            "被 Google 风控，或缺少登录态。可先换一个网络节点重试；如仍失败，"
+            "到「设置 → Cookie 文件」导入已登录 YouTube 的 cookies.txt"
+            "（注意：带 Cookie 可能让部分视频画质降到 360p）。",
+        "Sign in to confirm your age":
+            "YouTube 要求登录并确认年龄。请到「设置 → Cookie 文件」导入已登录 YouTube 的"
+            " cookies.txt（注意：带 Cookie 可能让部分视频画质降到 360p）。",
         "Unable to extract": "YouTube 改版了，当前内置的解析引擎跟不上，需要等应用更新。",
         "timed out": "连不上 YouTube。境外站点需要代理，请检查网络。",
     },
@@ -1329,7 +1360,7 @@ PLATFORM_ERROR_HINTS = {
 }
 
 
-def friendly_error(raw: str, platform: str = "") -> str:
+def friendly_error(raw: str, platform: str = "", url: str = "") -> str:
     """把英文报错翻译成中文说明。
 
     匹配顺序（越具体越优先）：
@@ -1341,20 +1372,41 @@ def friendly_error(raw: str, platform: str = "") -> str:
     if not text:
         return "解析失败，但没有拿到具体原因。可以打开「引擎自检页」看看细节。"
 
+    low_text = text.lower()
+    low_url = (url or "").lower()
+
+    # TikTok 的 /photo/<id> 与 /foryou 都统一报 Unsupported URL，但原因完全不同，
+    # 且都不是「缺 Cookie」能解决的：按链接形态直接给准确说明。
+    if platform == "TikTok" and "unsupported url" in low_text:
+        if "/photo/" in low_url:
+            return (
+                "TikTok 图集 / 照片帖（链接里带 /photo/）当前版本暂不支持，"
+                "只支持单条视频作品链接（带 /video/，或 vm.tiktok.com 短链）。"
+                f"\n\n原始报错：{_brief(text)}"
+            )
+        if any(p in low_url for p in ("/foryou", "/following", "/discover")):
+            return (
+                "这是 TikTok 首页 / 推荐流链接，不是单条作品链接。请打开具体视频，"
+                "从分享菜单复制包含 /video/ 的链接或 vm.tiktok.com 短链；"
+                "短剧 / 合集如果只能分享出 /foryou 页面，当前版本无法定位到具体内容。"
+                f"\n\n原始报错：{_brief(text)}"
+            )
+
     if platform:
         for needle, hint in (PLATFORM_ERROR_HINTS.get(platform) or {}).items():
-            if needle.lower() in text.lower():
+            if needle.lower() in low_text:
                 return f"{hint}\n\n原始报错：{_brief(text)}"
 
     for needle, hint in ERROR_HINTS:
-        if needle.lower() in text.lower():
+        if needle.lower() in low_text:
             return f"{hint}\n\n原始报错：{_brief(text)}"
 
     return (
-        "解析失败。常见原因有以下几种：\n"
-        "① 该视频需要登录（可到「设置」导入 Cookie）；\n"
-        "② 视频有地区限制、已被删除或设为私享；\n"
-        "③ 站点改版，当前内置的解析引擎还不支持。\n\n"
+        "解析失败，当前没有识别到可下载的视频。常见原因：\n"
+        "① 这是图文 / 图集 / 多图 / 直播 / 列表内容（当前多数平台只支持单条视频）；\n"
+        "② 需要登录态或 Cookie（可到「设置 → Cookie 文件」导入）；\n"
+        "③ 链接失效、地区限制，或站点改版。\n"
+        "可以先确认复制的是单条作品链接；仍失败的话，把下方原始报错发给开发者。\n\n"
         f"原始报错：{_brief(text)}"
     )
 
@@ -2395,7 +2447,12 @@ class Engine:
                 return rule or {}
         return {}
 
-    def _base_opts(self, url: str) -> dict:
+    def _base_opts(self, url: str, force_cookies: bool = False) -> dict:
+        """yt-dlp 的公共参数，四个平台共用。
+
+        force_cookies 供 YouTube 解析遇机器人验证时单次回退使用：默认不带 Cookie
+        以保住 1080p；只有用户已经导入 Cookie 且无 Cookie 被风控时，才临时带上重试。
+        """
         eng = self.defaults.get("engine") or {}
         dl = self.defaults.get("download") or {}
         opts: dict = {
@@ -2432,7 +2489,7 @@ class Engine:
 
         # Cookie 按平台决定是否带：X/Instagram 不带会失败，
         # 而 YouTube 带了会把画质从 1080p 降到 360p，所以不能一律带上。
-        if self.platform_rule(url).get("use_cookies"):
+        if force_cookies or self.platform_rule(url).get("use_cookies"):
             path = self.cookie_file
             if path and os.path.isfile(path):
                 opts["cookiefile"] = path
@@ -2446,12 +2503,18 @@ class Engine:
         """
         if not self.platform_rule(url).get("use_cookies"):
             return ""
+        low = (err or "").lower()
+        # 链接形态 / 内容形态本身不支持（纯图片帖、图集轮播、/photo/、/foryou、主页）
+        # 时，无论有没有 Cookie 都解析不了；这时候再补「你还没导入 Cookie」纯属误导。
+        if any(k in low for k in ("unsupported url", "there is no video in this post",
+                                  "no video formats found", "no video could be found",
+                                  "not a valid url")):
+            return ""
         path = self.cookie_file
         if not path:
             return "\n提示：该平台需要 Cookie 才能解析，但你还没导入 Cookie 文件（可在「设置」里选择）。"
         if not os.path.isfile(path):
             return f"\n提示：已导入的 Cookie 文件找不到了（{path}），请重新导入。"
-        low = (err or "").lower()
         # 平台把请求送进登录页 / 验证码页时，成因是「这次请求被判成了自动化」，
         # 而不是「Cookie 过期」——此时再附一句「Cookie 可能已过期」会把人带偏
         # （实测：用户刚重新登录、导入的是全新 Cookie，界面照样收到这句）。
@@ -2573,15 +2636,35 @@ class Engine:
         logger = _Logger()
         opts["logger"] = logger
 
+        info = None
+        raw = ""
         try:
             with _YDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except Exception as exc:  # noqa: BLE001
             raw = logger.last_error or f"{type(exc).__name__}: {exc}"
+            # YouTube 默认不带 Cookie 以保 1080p；但被「不是机器人」验证拦住且用户
+            # 已经导入 Cookie 时，单次回退带 Cookie 重试（可能降画质，但总比全失败好）。
+            if (platform == "YouTube" and "sign in to confirm" in raw.lower()
+                    and not opts.get("cookiefile")
+                    and self.cookie_file and os.path.isfile(self.cookie_file)):
+                logger_cookie = _Logger()
+                opts_cookie = self._base_opts(url, force_cookies=True)
+                opts_cookie["format"] = "bv*+ba/b"
+                opts_cookie["logger"] = logger_cookie
+                try:
+                    with _YDL(opts_cookie) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                    raw = ""
+                except Exception as exc_cookie:  # noqa: BLE001
+                    raw = (logger_cookie.last_error
+                           or f"{type(exc_cookie).__name__}: {exc_cookie}")
+
+        if info is None:
             # X 也留一条兜底链路（现在它是兜底：第三方优先，见上面）
             if platform == "X":
                 # 走到这儿说明第三方和 yt-dlp 都失败了，两段原因都要给出来
-                tip = friendly_error(raw, platform) + self._cookie_hint(url, raw)
+                tip = friendly_error(raw, platform, url) + self._cookie_hint(url, raw)
                 return {"ok": False, "error": (x_err + "\n" if x_err else "") + tip}
             if platform == "小红书":
                 # 正常走不到这里了（小红书在上面就短路成浏览器模式）。
@@ -2611,7 +2694,7 @@ class Engine:
                 }
             return {
                 "ok": False,
-                "error": friendly_error(raw, platform) + self._cookie_hint(url, raw),
+                "error": friendly_error(raw, platform, url) + self._cookie_hint(url, raw),
             }
 
         if not info:

@@ -128,7 +128,17 @@ fun PlayerBox(
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
 
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val boxHeight = (maxWidth / aspect).coerceAtMost(screenHeight * 0.40f)
+        // Media3 1.11 的 ControllerLayoutManager 在高度过矮时会切到「极简模式」：
+        // 底部控制栏（时间 / 设置 / 全屏按钮）会被整个隐藏，只留中央播放键和贴底的进度条。
+        // 阈值约为 中心控制区高度 + 2 × 底栏高度 ≈ 192dp，16:9 横屏按卡片宽度算只有
+        // 约 167dp，正好落进极简模式，导致横屏视频 / 番剧的预览没有时长；竖屏视频
+        // 按 40% 屏高（约 320dp）则正常显示。这里给横屏留 220dp 最小高度，代价只是
+        // 上下各二十多 dp 的深色留边，换来进度条时间与完整控制栏始终可见。
+        val minHeight = 220.dp
+        val maxHeight = screenHeight * 0.40f
+        val boxHeight = (maxWidth / aspect).coerceAtMost(maxHeight).coerceAtLeast(
+            minHeight.coerceAtMost(maxHeight)
+        )
 
         Box(
             Modifier

@@ -647,6 +647,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 新的「完成」→ 通知相册收录一次（详见 scannedSeq 的说明）
                     if (state.isDone && state.seq != scannedSeq) {
                         scannedSeq = state.seq
+                        // B站 / YouTube 这类分轨流的解析结果本来没有可播源，只能靠产物文件预览。
+                        // 不能只依赖下载条里的 done 状态：完成提示 2.5 秒后会自动淡出并 dismiss，
+                        // 一旦 type 变回 idle，ParseScreen 的 justDownloaded 立刻为 null、播放源消失，
+                        // 正在播的视频会被踢回「需下载后才能播放」。这里把产物路径写回当前解析结果，
+                        // 后续播放只认 video.playSource（localPath 优先），不再受提示条生命周期影响。
+                        val current = _parse.value
+                        if (current is ParseUi.Done && current.video.sourceUrl == state.url &&
+                            !current.video.isGallery && state.path.isNotBlank() &&
+                            File(state.path).isFile
+                        ) {
+                            _parse.value = ParseUi.Done(
+                                current.video.copy(localPath = state.path)
+                            )
+                        }
                         refreshHistory()
                         notifyMediaScanner(state.path, state.files)
                     }
