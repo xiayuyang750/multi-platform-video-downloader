@@ -77,14 +77,14 @@ https://watermark-license.你的子域.workers.dev
 
 ### 7. 让 App 指到这个地址
 
-打包时加参数：
+`android/app/build.gradle.kts` 已默认内置正式地址 `https://watermark-license.xiayuyang750.workers.dev`，直接打包即可用。换自定义域名或本地联调时再覆盖：
 
 ```powershell
 & 'D:\Dev-env\Gradle97\Program\bin\gradle.bat' -p android assembleRelease --offline `
   "-PlicenseBaseUrl=https://watermark-license.你的子域.workers.dev"
 ```
 
-不加这个参数时，App 里会明确提示「授权服务器还没有配置」。
+构建时若地址仍含 `not-configured` 会直接报错拦截，避免再打出新装无法激活的包。
 
 ---
 

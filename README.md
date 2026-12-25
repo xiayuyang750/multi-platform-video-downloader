@@ -301,6 +301,7 @@ ffmpeg 和 QuickJS 都是**本项目用 NDK r30 交叉编译**的（脚本见 `a
 | B站横屏 / 番剧预览有进度条但没有时间 | Media3 1.11 在高度不足约 192dp 时切到极简模式，隐藏整个 `exo_bottom_bar`；16:9 横屏按卡片宽度只有约 167dp。给播放器加 220dp 最小高度后完整底栏恢复常显 |
 | B站下载完成后播放 1–2 秒又回到「需下载后才能播放」 | 下载完成提示条 2.5 秒后淡出会把 `done` 状态清回 `idle`，`justDownloaded` 变 null 后分轨流解析结果失去唯一本地播放源。改为下载完成时把产物路径写回解析结果的 `localPath` |
 | YouTube 失败提示说「要求登录确认年龄」 | 原始报错是 `Sign in to confirm you're not a bot`，被 `Sign in to confirm` 前缀抢了匹配。拆开两条映射，并支持已导入 Cookie 时单次带 Cookie 重试 |
+| 新装激活提示「授权服务器还没有配置」 | 授权地址只由打包命令行 `-PlicenseBaseUrl` 传入，默认则是占位符，漏传就打出坏包；已激活设备因本地 token 仍在、校验失败按非致命处理而不受影响，只有新装 / 重新激活才会暴露。改为默认内置正式 Worker 地址，并在构建期拦截占位地址 |
 
 ---
 
@@ -335,6 +336,9 @@ gradle -p android assembleDebug
 
 # 3. 安装到设备
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+
+# 打正式包（授权服务地址已默认内置，直接打包即可激活）
+gradle -p android assembleRelease
 ```
 
 > 两个原生库体积较大，未纳入版本控制，由脚本生成。

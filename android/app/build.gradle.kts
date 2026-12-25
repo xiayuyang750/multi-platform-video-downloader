@@ -22,12 +22,18 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
-// 授权服务地址。默认是占位符（App 里会明确提示「尚未配置」）；
-// 打包时用 -PlicenseBaseUrl=https://xxx.workers.dev 覆盖，不必改代码。
+// 授权服务地址。默认内置正式 Worker 地址，直接打包即可用；
+// 本地联调或换自定义域名时用 -PlicenseBaseUrl=... 覆盖。
+// 以前这里默认是占位符、只靠命令行传参，漏传就会打出「授权服务器还没有配置」的坏包
+// （v1.0.9、v2.2.1 都踩过），所以下面加了构建期拦截。
 val licenseBaseUrl = (project.findProperty("licenseBaseUrl") as String?)
     ?.trim()
     ?.takeIf { it.isNotEmpty() }
-    ?: "https://license-not-configured.invalid"
+    ?: "https://watermark-license.xiayuyang750.workers.dev"
+
+require(!licenseBaseUrl.contains("not-configured")) {
+    "licenseBaseUrl 仍是占位地址，打出的包无法激活；请去掉该参数或传入真实授权服务地址。"
+}
 
 android {
     namespace = "com.ytdlp.android"
