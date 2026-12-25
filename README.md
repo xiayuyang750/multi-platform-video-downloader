@@ -99,7 +99,7 @@ v2.2.1 不再把一套方案硬套所有手机，而是新增**设备画像**（
 | 品牌 / 系统 | 保存策略 | 实际行为 |
 |---|---|---|
 | **vivo / iQOO** | `VIVO_DUAL` | 同名图片 + mp4；写 `live_photo` 字段并追加 144 字节级 JPEG 私有尾段，两处编号一致 |
-| **小米 / Redmi / POCO** | `MOTION_PHOTO` | 合并为单个 JPEG（XMP + 内嵌 MP4）；朋友 Redmi 真机实测仅此单文件方案会被 HyperOS 相册识别为实况 |
+| **小米 / Redmi / POCO** | `MOTION_PHOTO` | 合并为单个 JPEG（XMP + 内嵌 MP4）；红米真机实测实况标识 / 播放 / 编辑全部通过，同名双文件均不识别（原生样本另含 HDR GainMap，非识别必需） |
 | **OPPO / 一加 / realme** | `OPPO_MOTION` | 合并为单个 JPEG：EXIF `UserComment=oplus_8388608` + `OpCamera` v2 XMP + 标准 `GCamera`/`Container` 目录 + MPF APP2 + 末尾内嵌 MP4；文件结构已自检，待 ColorOS 真机相册反馈 |
 | **其他未验证品牌** | `SAME_NAME_PAIR` | 保守保留同名图片 + mp4，不写任何厂商私有数据，绝不吞掉内容 |
 

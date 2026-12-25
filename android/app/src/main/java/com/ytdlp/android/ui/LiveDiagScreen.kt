@@ -620,6 +620,10 @@ private fun suggestionFor(checks: Map<String, SampleChecks>): String {
     val badges = checks.filterValues { it.badge }.keys
     return when {
         "C" in badges -> "VIVO_DUAL（vivo 尾段 + live_photo 字段）"
+        // 小米 / Redmi 实测同一台机可同时识别 D 与 E（两者都是单文件规范），
+        // 不能再按 E 优先误判成 OPPO 方案；提示按品牌自动策略即可
+        "D" in badges && "E" in badges ->
+            "单文件方案均可识别（D Motion Photo / E O Live Photo），按品牌自动策略写入即可"
         "E" in badges -> "OPPO_MOTION（单文件 O Live Photo：OpCamera XMP + EXIF 标记 + MPF）"
         "D" in badges && "A" !in badges -> "MOTION_PHOTO（单文件 Motion Photo）"
         "A" in badges -> "SAME_NAME_PAIR（同名双文件）"
