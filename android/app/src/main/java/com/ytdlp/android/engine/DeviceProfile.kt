@@ -8,17 +8,20 @@ import java.util.Locale
 /**
  * 实况图在目标机型上的保存方案。
  *
- * Android 没有统一的实况照片格式，这里只区分三类：
+ * Android 没有统一的实况照片格式，这里区分四类：
  *  - VIVO_DUAL：vivo / iQOO，同名图片 + mp4，JPEG 尾段 + MediaStore live_photo 字段，
  *    已真机验证；
  *  - MOTION_PHOTO：Google Motion Photo 规范，单文件 JPEG（XMP 声明 + 末尾内嵌 MP4），
- *    仅用于已验证的小米 / 红米 / POCO（红米 HyperOS 4.0 实测单文件可识别）；
+ *    用于小米 / 红米 / POCO（红米 HyperOS 4.0 实测单文件可识别）；
+ *  - OPPO_MOTION：OPPO / 一加 / realme 的 O Live Photo（单文件 JPEG + OpCamera XMP +
+ *    EXIF UserComment 标记 + MPF + 末尾内嵌 MP4）；
  *  - SAME_NAME_PAIR：同名图片 + mp4，不写厂商私有尾段；未验证品牌及未知品牌走这条保守策略
  *    （保留独立 mp4，避免单文件不被相册识别时吞掉视频）。
  */
 enum class LivePhotoStrategy {
     VIVO_DUAL,
     MOTION_PHOTO,
+    OPPO_MOTION,
     SAME_NAME_PAIR,
 }
 
@@ -33,8 +36,12 @@ data class DeviceProfile(
     /** 是否使用 vivo 私有尾段 + MediaStore 字段 */
     val usesVivoTail: Boolean get() = strategy == LivePhotoStrategy.VIVO_DUAL
 
-    /** 实况页「生成单文件动态照片」的默认值 */
-    val prefersSingleFile: Boolean get() = strategy == LivePhotoStrategy.MOTION_PHOTO
+    /** 实况产物是否为单文件（小米 / 红米 / POCO 的 Google Motion Photo、OPPO 系的 O Live Photo） */
+    val prefersSingleFile: Boolean
+        get() = strategy == LivePhotoStrategy.MOTION_PHOTO || strategy == LivePhotoStrategy.OPPO_MOTION
+
+    /** 是否使用 OPPO / 一加 / realme 的单文件 O Live Photo 封装 */
+    val usesOppoMotion: Boolean get() = strategy == LivePhotoStrategy.OPPO_MOTION
 
     val summary: String get() = "$manufacturer/$brand $model -> $strategy"
 }
@@ -46,7 +53,7 @@ data class DeviceProfile(
 object DeviceProfileDetector {
 
     /** 品牌策略表版本。新增或调整品牌映射时加一，已安装设备会重新检测一次 */
-    const val VERSION = 4
+    const val VERSION = 5
 
     fun detect(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
@@ -79,8 +86,10 @@ object DeviceProfileDetector {
             has("vivo", "iqoo") -> LivePhotoStrategy.VIVO_DUAL
             // 红米 25053RT47C（HyperOS 4.0）实测：仅单文件 Motion Photo 在相册中显示实况标识，
             // 同名双文件不显示实况标识；MediaStore 无 live_photo 字段
-            // OPPO / 荣耀 / 华为 / Google 等尚未真机验证，先走保守双文件，避免单文件不被识别时吞掉 mp4
             has("xiaomi", "redmi", "poco") -> LivePhotoStrategy.MOTION_PHOTO
+            // OPPO / 一加 / realme：ColorOS 相册识别 O Live Photo（单文件 + OpCamera XMP +
+            // EXIF UserComment 标记 + MPF）；荣耀 / 华为 / Google 等尚未适配，仍走保守双文件
+            has("oppo", "oneplus", "realme", "oplus") -> LivePhotoStrategy.OPPO_MOTION
             else -> LivePhotoStrategy.SAME_NAME_PAIR
         }
     }

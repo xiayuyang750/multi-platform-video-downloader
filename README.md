@@ -92,7 +92,7 @@ Python 3.12 运行时、ffmpeg、QuickJS 全部随包分发（ffmpeg 和 QuickJS
 
 ### 1. 实况图：按品牌自适应，写对该写的字段
 
-Android 没有统一的实况照片格式。vivo / iQOO 用 `live_photo` 媒体库字段 + JPEG 尾部私有段；Google / Pixel 与小米 HyperOS 走 Motion Photo 规范（JPEG + XMP 声明 + 末尾内嵌 MP4）；其他厂商各有各的私有实现。
+Android 没有统一的实况照片格式。vivo / iQOO 用 `live_photo` 媒体库字段 + JPEG 尾部私有段；Google / Pixel 与小米 HyperOS 走 Motion Photo 规范（JPEG + XMP 声明 + 末尾内嵌 MP4）；OPPO / 一加 / realme 走 ColorOS 的 O Live Photo（单文件 + `OpCamera` XMP + EXIF 标记 + MPF）；其他厂商各有各的私有实现。
 
 v2.2.1 不再把一套方案硬套所有手机，而是新增**设备画像**（`DeviceProfile`）：首次启动读取 Build 信息识别品牌 / 型号并落盘缓存，之后每次保存直接按策略分流：
 
@@ -100,6 +100,7 @@ v2.2.1 不再把一套方案硬套所有手机，而是新增**设备画像**（
 |---|---|---|
 | **vivo / iQOO** | `VIVO_DUAL` | 同名图片 + mp4；写 `live_photo` 字段并追加 144 字节级 JPEG 私有尾段，两处编号一致 |
 | **小米 / Redmi / POCO** | `MOTION_PHOTO` | 合并为单个 JPEG（XMP + 内嵌 MP4）；朋友 Redmi 真机实测仅此单文件方案会被 HyperOS 相册识别为实况 |
+| **OPPO / 一加 / realme** | `OPPO_MOTION` | 合并为单个 JPEG：EXIF `UserComment=oplus_8388608` + `OpCamera` v2 XMP + 标准 `GCamera`/`Container` 目录 + MPF APP2 + 末尾内嵌 MP4；文件结构已自检，待 ColorOS 真机相册反馈 |
 | **其他未验证品牌** | `SAME_NAME_PAIR` | 保守保留同名图片 + mp4，不写任何厂商私有数据，绝不吞掉内容 |
 
 保存链路同时做了两件关键的事：
@@ -117,7 +118,7 @@ v2.2.1 不再把一套方案硬套所有手机，而是新增**设备画像**（
 - **拖动即所见**：基于 ExoPlayer 精确 seek + `VideoFrameMetadataListener`，等上一帧真正渲染再处理下一个位置，拖动期间预览逐帧跟手，而不是松手才刷新；保存时按同一毫秒交给 ffmpeg 精确抽帧，预览与成品一致；
 - **默认与回退**：选视频默认停在时长中点，片尾保留 50ms 余量避免抽到黑帧；用户手动拖过滑杆后以滑杆位置优先，不再被同目录同名原图「截胡」；重选视频自动回中点；
 - **操作不超一屏**：摘要折叠 + 保存 / 查看并排一行，选视频后无需下滑；展开态切换页面时预览随页面淡出，不会残留方框黑影（`TextureView` 替代 `SurfaceView`）；
-- **开发者覆盖**：页面底部折叠「实况图合成方式（开发者）」，提供自动 / A / B / C / D 互斥单选，可临时验证四类实况结构；手动选择优先级高于品牌检测、仅本次进入页面有效，离开自动复位。
+- **开发者覆盖**：页面底部折叠「实况图合成方式（开发者）」，提供自动 / A / B / C / D / OPPO 互斥单选，可临时验证各类实况结构；手动选择优先级高于品牌检测、仅本次进入页面有效，离开自动复位。
 
 ### 3. 实况诊断工具 v2：把陌生机型变成一份可复现的报告
 
@@ -125,7 +126,7 @@ v2.2.1 不再把一套方案硬套所有手机，而是新增**设备画像**（
 
 - **设备画像**：读取 ROM 属性（HyperOS / MIUI / ColorOS / OriginOS / HarmonyOS 等）与常见系统相册包的 `versionName / versionCode`；
 - **原生样本解析**：照片选择器挑一张该品牌相机拍的实况图，在本机解析 JPEG 尺寸、EOI 偏移、XMP `GCamera` / `OpCamera` / `Container:Item`、文件尾部私有标记（`cameralbum!`、`LIVE_`、`v6_f`、`SEFH`、`SEFT`、`MotionPhoto_Data`、`nubiaVpfile` 等）以及内嵌 MP4 的偏移与大小；
-- **三维行为勾选**：A / B / C / D 四类候选样本分别记录「实况标识 / 可播放 / 可编辑」，不再只有一个笼统的「识别为实况」；
+- **三维行为勾选**：A / B / C / D / E 五类候选样本（E 为 OPPO / 一加 / realme 的 O Live Photo 方案）分别记录「实况标识 / 可播放 / 可编辑」，不再只有一个笼统的「识别为实况」；
 - **结构化输出**：导出 `schemaVersion = 2` 的 JSON 与 Markdown 报告（含 MediaStore 全部列名、样本字段值与自动推断结论），支持复制、系统分享、保存为 `.md`；
 - **反馈直传**：意见反馈页新增「文档（选填）」附件，任意文档（诊断报告 `.md` / `.json`，或文本 / 日志等其他文件）≤ 5 MB 均可走企业微信群机器人文件消息发送；选中显示真实文件名、可移除，发送顺序「文字 → 文档 → 截图」。截图仍是静态 JPEG，动效证据交给诊断报告。设置页新增「实况诊断（测试）」入口卡片，可直接进入诊断页。
 

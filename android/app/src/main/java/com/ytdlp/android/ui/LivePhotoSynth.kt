@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.RandomAccessFile
@@ -229,6 +231,247 @@ object LivePhotoSynth {
             String(head, 4, 4, Charsets.US_ASCII) == "ftyp"
         }
     }.getOrDefault(false)
+
+    // ==================== OPPO / 一加 / realme 单文件实况 ====================
+
+    /**
+     * OPPO ColorOS 相册识别动态照片的 EXIF UserComment 标记。
+     *
+     * 只用 XMP 时 OPPO / realme 相册会当静态图；原生 O Live（olive_editor）写入的是
+     * 小写 `oplus_8388608`，ColorOS 14+ 真机样本的合成工具也依赖它。
+     */
+    private const val OPPO_MARKER = "oplus_8388608"
+
+    /** 固定 74 字节：FF E2 + 长度(2) + "MPF\0" + 大端 TIFF（含 16 字节 MPEntry）。 */
+    private const val MPF_SEGMENT_SIZE = 74
+
+    /**
+     * 生成 OPPO / 一加 / realme 相册可识别的单文件实况（O Live Photo）。
+     *
+     * 结构（对照 ColorOS 14+ 真机样本与公开验证实现）：
+     *   SOI → [EXIF：UserComment=oplus_8388608] → XMP APP1（GCamera + OpCamera v2 + Container）
+     *       → MPF APP2（NumberOfImages=1）→ 原图数据 → EOI → 追加 MP4
+     *
+     * 几个容易漏的点：
+     *  - 只写 XMP 不够：ColorOS 相册还会核对 EXIF `UserComment` 里的识别标记；
+     *  - `OpCamera:VideoLength` 与 Container 里 `MotionPhoto` 的 `Item:Length` 都等于追加 MP4 的字节数；
+     *  - MPF 的 `MPEntry` 记录的是「整张 JPEG（含 XMP 与 MPF 段）」的字节数，不是原图大小；
+     *  - 原图已有的旧 XMP / MPF 段会先移除，避免同一文件出现两份互相冲突的声明。
+     */
+    fun embedOppo(image: File, video: File, out: File): File {
+        require(isJpeg(image)) { "OPPO 实况只支持 JPEG 图片，请选择 jpg / jpeg" }
+        require(isMp4(video)) { "视频不是标准 MP4 容器，无法塞进实况图" }
+
+        out.parentFile?.mkdirs()
+        val work = File(out.parentFile, ".${out.name}.oppo.tmp")
+        try {
+            // 1) 去掉原图里旧的 XMP / MPF 段，保留 EXIF 与其它段
+            val base = stripXmpAndMpf(image.readBytes())
+            work.writeBytes(base)
+
+            // 2) 在 EXIF 的 UserComment 写入 OPPO 识别标记
+            val exifOk = runCatching {
+                val exif = ExifInterface(work.absolutePath)
+                exif.setAttribute(ExifInterface.TAG_USER_COMMENT, OPPO_MARKER)
+                exif.saveAttributes()
+            }.isSuccess
+            if (!exifOk) {
+                // 极少见：ExifInterface 写不进去时，至少补一段只含 UserComment 的最小 EXIF
+                work.writeBytes(insertMinimalExifUserComment(base, OPPO_MARKER))
+            }
+
+            val jpeg = work.readBytes()
+            val videoLen = video.length()
+            val xmpSeg = buildOppoXmpSegment(videoLen)
+            // MPF 里记录的「主图长度」= 最终 JPEG 部分的总字节数（含即将插入的 XMP 与 MPF 段）
+            val primaryLen = jpeg.size.toLong() + xmpSeg.size + MPF_SEGMENT_SIZE
+            val mpfSeg = buildMpfSegment(primaryLen)
+            check(mpfSeg.size == MPF_SEGMENT_SIZE) { "MPF 段长度异常" }
+            val insertAt = findAppendInsertPos(jpeg)
+
+            out.outputStream().use { os ->
+                os.write(jpeg, 0, insertAt)
+                os.write(xmpSeg)
+                os.write(mpfSeg)
+                os.write(jpeg, insertAt, jpeg.size - insertAt)
+                FileInputStream(video).use { it.copyTo(os, 64 * 1024) }
+            }
+            return out
+        } finally {
+            work.delete()
+        }
+    }
+
+    /** 去掉 JPEG 头部的旧 XMP（标准 xap APP1）与旧 MPF（APP2）段；其余字节原样保留。 */
+    private fun stripXmpAndMpf(src: ByteArray): ByteArray {
+        require(src.size >= 4 && src[0] == 0xFF.toByte() && src[1] == 0xD8.toByte()) { "不是 JPEG 图片" }
+        val xmpSig = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.US_ASCII)
+        val out = ByteArrayOutputStream(src.size)
+        out.write(0xFF)
+        out.write(0xD8)
+        var p = 2
+        while (p + 1 < src.size) {
+            if (src[p] != 0xFF.toByte()) break
+            val marker = src[p + 1].toInt() and 0xFF
+            if (marker == 0xFF) {
+                // 填充字节
+                p++
+                continue
+            }
+            if (marker == 0xDA || marker == 0xD9) break
+            if (marker == 0x01 || marker in 0xD0..0xD7) {
+                out.write(src, p, 2)
+                p += 2
+                continue
+            }
+            if (p + 4 > src.size) break
+            val segLen = ((src[p + 2].toInt() and 0xFF) shl 8) or (src[p + 3].toInt() and 0xFF)
+            if (segLen < 2 || p + 2 + segLen > src.size) break
+            val payloadStart = p + 4
+            val payloadLen = segLen - 2
+            val isOldXmp = marker == 0xE1 && payloadLen >= xmpSig.size &&
+                xmpSig.indices.all { src[payloadStart + it] == xmpSig[it] }
+            val isOldMpf = marker == 0xE2 && payloadLen >= 4 &&
+                src[payloadStart] == 'M'.code.toByte() && src[payloadStart + 1] == 'P'.code.toByte() &&
+                src[payloadStart + 2] == 'F'.code.toByte() && src[payloadStart + 3] == 0.toByte()
+            if (!isOldXmp && !isOldMpf) out.write(src, p, 2 + segLen)
+            p += 2 + segLen
+        }
+        if (p < src.size) out.write(src, p, src.size - p)
+        return out.toByteArray()
+    }
+
+    /** 最小大端 EXIF：只含 ExifIFD 指向的一条 UserComment（ExifInterface 写入失败时兜底）。 */
+    private fun insertMinimalExifUserComment(jpeg: ByteArray, marker: String): ByteArray {
+        val comment = ("ASCII\u0000\u0000\u0000" + marker).toByteArray(Charsets.US_ASCII)
+        val tiff = ByteArrayOutputStream()
+        fun w16(v: Int) { tiff.write((v shr 8) and 0xFF); tiff.write(v and 0xFF) }
+        fun w32(v: Int) {
+            tiff.write((v shr 24) and 0xFF); tiff.write((v shr 16) and 0xFF)
+            tiff.write((v shr 8) and 0xFF); tiff.write(v and 0xFF)
+        }
+        tiff.write(0x4D); tiff.write(0x4D) // MM：大端
+        w16(42); w32(8)
+        // IFD0（偏移 8）：1 条 ExifIFD 指针 0x8769 → 偏移 26
+        w16(1); w16(0x8769); w16(4); w32(1); w32(26); w32(0)
+        // ExifIFD（偏移 26）：1 条 UserComment 0x9286，22 字节放在偏移 44
+        w16(1); w16(0x9286); w16(7); w32(comment.size); w32(44); w32(0)
+        tiff.write(comment)
+        val payload = "Exif\u0000\u0000".toByteArray(Charsets.US_ASCII) + tiff.toByteArray()
+        val segLen = payload.size + 2
+        val seg = ByteArray(4 + payload.size)
+        seg[0] = 0xFF.toByte(); seg[1] = 0xE1.toByte()
+        seg[2] = ((segLen shr 8) and 0xFF).toByte(); seg[3] = (segLen and 0xFF).toByte()
+        System.arraycopy(payload, 0, seg, 4, payload.size)
+        val out = ByteArrayOutputStream(jpeg.size + seg.size)
+        out.write(jpeg, 0, 2)
+        out.write(seg)
+        out.write(jpeg, 2, jpeg.size - 2)
+        return out.toByteArray()
+    }
+
+    /** OPPO 单文件实况的 XMP APP1：GCamera 标准字段 + OpCamera v2 + Container 两项目录。 */
+    private fun buildOppoXmpSegment(videoLen: Long): ByteArray {
+        val xml = """
+            <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+            <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 5.1.0-jc003">
+             <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about=""
+                xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+                xmlns:OpCamera="http://ns.oplus.com/photos/1.0/camera/"
+                xmlns:Container="http://ns.google.com/photos/1.0/container/"
+                xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+               GCamera:MotionPhoto="1"
+               GCamera:MotionPhotoVersion="1"
+               GCamera:MotionPhotoPresentationTimestampUs="0"
+               OpCamera:MotionPhotoPrimaryPresentationTimestampUs="0"
+               OpCamera:MotionPhotoOwner="oplus"
+               OpCamera:OLivePhotoVersion="2"
+               OpCamera:MotionPhotoFeatureFlag="1"
+               OpCamera:VideoLength="$videoLen">
+               <Container:Directory>
+                <rdf:Seq>
+                 <rdf:li rdf:parseType="Resource">
+                  <Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/>
+                 </rdf:li>
+                 <rdf:li rdf:parseType="Resource">
+                  <Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="$videoLen" Item:Padding="0"/>
+                 </rdf:li>
+                </rdf:Seq>
+               </Container:Directory>
+              </rdf:Description>
+             </rdf:RDF>
+            </x:xmpmeta>
+            <?xpacket end="w"?>
+        """.trimIndent()
+        val payload = XMP_SIG.toByteArray(Charsets.US_ASCII) + xml.toByteArray(Charsets.UTF_8)
+        val seg = ByteArray(4 + payload.size)
+        seg[0] = 0xFF.toByte()
+        seg[1] = 0xE1.toByte()
+        val total = payload.size + 2
+        seg[2] = ((total shr 8) and 0xFF).toByte()
+        seg[3] = (total and 0xFF).toByte()
+        System.arraycopy(payload, 0, seg, 4, payload.size)
+        return seg
+    }
+
+    /** MPF APP2：大端 TIFF，3 条索引（版本 0100 / 图片数 1 / 唯一 MPEntry）。 */
+    private fun buildMpfSegment(primaryLen: Long): ByteArray {
+        val tiff = ByteArrayOutputStream()
+        fun w16(v: Int) { tiff.write((v shr 8) and 0xFF); tiff.write(v and 0xFF) }
+        fun w32(v: Long) {
+            tiff.write(((v shr 24) and 0xFF).toInt()); tiff.write(((v shr 16) and 0xFF).toInt())
+            tiff.write(((v shr 8) and 0xFF).toInt()); tiff.write((v and 0xFF).toInt())
+        }
+        tiff.write(0x4D); tiff.write(0x4D) // MM
+        w16(42); w32(8)
+        w16(3)
+        // 0xB000 MPFVersion：UNDEFINED×4，"0100" 内联
+        w16(0xB000); w16(7); w32(4)
+        tiff.write('0'.code); tiff.write('1'.code); tiff.write('0'.code); tiff.write('0'.code)
+        // 0xB001 NumberOfImages：LONG×1 = 1
+        w16(0xB001); w16(4); w32(1); w32(1)
+        // 0xB002 MPEntry：UNDEFINED×16，数据在偏移 50
+        w16(0xB002); w16(7); w32(16); w32(50)
+        w32(0) // 下一个 IFD
+        // MPEntry（偏移 50）：属性 0x00030000（Baseline Primary）、主图字节数、偏移 0、依赖图 0/0
+        w32(0x00030000L); w32(primaryLen); w32(0); w16(0); w16(0)
+        val body = "MPF\u0000".toByteArray(Charsets.US_ASCII) + tiff.toByteArray()
+        val segLen = body.size + 2
+        val out = ByteArray(4 + body.size)
+        out[0] = 0xFF.toByte(); out[1] = 0xE2.toByte()
+        out[2] = ((segLen shr 8) and 0xFF).toByte(); out[3] = (segLen and 0xFF).toByte()
+        System.arraycopy(body, 0, out, 4, body.size)
+        return out
+    }
+
+    /** 找 JPEG 头部最后一个 APPn 段之后、DQT/DHT/SOF/SOS 之前的位置，用来插入 XMP 与 MPF。 */
+    private fun findAppendInsertPos(jpeg: ByteArray): Int {
+        var i = 2
+        var lastAppEnd = 2
+        val n = jpeg.size
+        while (i + 1 < n) {
+            if (jpeg[i] != 0xFF.toByte()) return lastAppEnd
+            var markerPos = i
+            while (markerPos + 1 < n && jpeg[markerPos + 1] == 0xFF.toByte()) markerPos++
+            if (markerPos + 1 >= n) return lastAppEnd
+            val marker = jpeg[markerPos + 1].toInt() and 0xFF
+            if (marker == 0xDA || marker == 0xD9) return lastAppEnd
+            // SOF、DQT、DHT 之后不再是元数据区
+            if (marker in 0xC0..0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) return lastAppEnd
+            if (marker == 0xDB || marker == 0xC4) return lastAppEnd
+            if (marker == 0x01 || marker in 0xD0..0xD7) {
+                i = markerPos + 2
+                continue
+            }
+            if (markerPos + 4 > n) return lastAppEnd
+            val segLen = ((jpeg[markerPos + 2].toInt() and 0xFF) shl 8) or (jpeg[markerPos + 3].toInt() and 0xFF)
+            if (segLen < 2 || markerPos + 2 + segLen > n) return lastAppEnd
+            i = markerPos + 2 + segLen
+            lastAppEnd = i
+        }
+        return lastAppEnd
+    }
 
     /**
      * 生成单文件动态照片：JPEG 里插 XMP + 末尾追加 MP4。

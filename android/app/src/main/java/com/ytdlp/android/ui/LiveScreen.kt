@@ -78,8 +78,9 @@ import java.util.concurrent.atomic.AtomicReference
  * 合成方式默认由品牌自动决定（详见 [DeviceProfile]）：
  *  - vivo / iQOO：同名配对 + 私有尾段 + `live_photo` 字段（C）
  *  - 小米 / 红米 / POCO：单文件（JPEG 内嵌 MP4 + XMP，D）
+ *  - OPPO / 一加 / realme：单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 内嵌 MP4，OPPO）
  *  - 未验证品牌：同名配对保守兜底（A）
- * 页面底部保留折叠的开发者选项，可临时覆盖成 A/B/C/D，离开页面自动恢复自动。
+ * 页面底部保留折叠的开发者选项，可临时覆盖成 A/B/C/D/OPPO，离开页面自动恢复自动。
  */
 @Composable
 fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
@@ -269,7 +270,7 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             Text(it, fontSize = Font.meta, color = tone.textMuted)
         }
 
-        // 开发者选项：普通界面按品牌自动合成，这里仅用于临时覆盖测试 A/B/C/D。
+        // 开发者选项：普通界面按品牌自动合成，这里仅用于临时覆盖测试 A/B/C/D/OPPO。
         Card {
             Row(
                 Modifier

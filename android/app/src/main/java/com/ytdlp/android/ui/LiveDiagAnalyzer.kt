@@ -181,15 +181,20 @@ object LiveDiagAnalyzer {
             val tailSearchStart = maxOf(0, bytes.size - 4096)
             val tailAscii = String(bytes, tailSearchStart, bytes.size - tailSearchStart, Charsets.ISO_8859_1)
             val tailUtf16 = String(bytes, tailSearchStart, bytes.size - tailSearchStart, Charsets.UTF_16BE)
+            // EXIF（含 OPPO 的 UserComment 标记）在文件头部，必须扫头部才看得到
+            val headLen = minOf(bytes.size, 256 * 1024)
+            val headAscii = String(bytes, 0, headLen, Charsets.ISO_8859_1)
             val markerDefs = listOf(
                 "com.android.camera.livephoto", "cameralbum!", "LIVE_", "v6_f",
                 "SEFH", "SEFT", "MotionPhoto_Data", "nubiaVpfile", "oplus_",
+                "Oplus_8388608", "oplus_8388608", "oplus_10485792",
                 "com.openharmony.covertime", "OpCamera", "MotionPhotoOwner",
                 "OLivePhotoVersion",
             )
             val markers = markerDefs.filter { m ->
                 tailAscii.contains(m) || tailUtf16.contains(m) ||
-                    (xmp?.contains(m) == true)
+                    headAscii.contains(m, ignoreCase = true) ||
+                    (xmp?.contains(m, ignoreCase = true) == true)
             }
             val liveLen = Regex("LIVE_(\\d{3,})").find(tailAscii)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: Regex("LIVE_(\\d{3,})").find(tailUtf16)?.groupValues?.getOrNull(1)?.toLongOrNull()
@@ -205,6 +210,9 @@ object LiveDiagAnalyzer {
                 }
             }
             val notes = mutableListOf<String>()
+            Regex("oplus_\\d+", RegexOption.IGNORE_CASE)
+                .find(headAscii + tailAscii + (xmp ?: ""))
+                ?.let { notes += "OPPO EXIF 标记：${it.value}" }
             if (mime.isNotEmpty() && isJpeg && !mime.contains("jpeg", true) && !mime.contains("jpg", true)) {
                 notes += "MediaStore MIME=$mime，但文件头是 JPEG"
             }

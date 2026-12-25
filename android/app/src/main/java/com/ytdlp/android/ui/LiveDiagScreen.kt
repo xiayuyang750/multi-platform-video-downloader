@@ -94,7 +94,7 @@ data class DiagGeneration(
 /**
  * 实况策略诊断页（测试版本功能）。
  *
- * 除了生成四组候选样本、让系统相册做黑盒判定之外，还支持：
+ * 除了生成五组候选样本（A–E）、让系统相册做黑盒判定之外，还支持：
  *  - 采集机型、ROM 属性、相册包名与版本、MediaStore 全部列；
  *  - 选择一张目标品牌相机拍的原生实况图，解析其 XMP / 尾部标记 / 内嵌 MP4；
  *  - 按「实况标识 / 可播放 / 可编辑」三维记录相册反馈；
@@ -231,13 +231,14 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             FieldLabel("这个页面做什么")
             Spacer12()
             Hint(
-                "会在相册的「$ALBUM_REL」目录生成四组候选样本，用来判断这台手机的系统相册认哪种实况格式：\n" +
+                "会在相册的「$ALBUM_REL」目录生成五组候选样本，用来判断这台手机的系统相册认哪种实况格式：\n" +
                     "A：纯同名双文件（jpg + mp4）\n" +
                     "B：同名双文件 + 尝试写 MediaStore 的 live_photo 字段\n" +
                     "C：同名双文件 + vivo 尾段 + live_photo 字段（vivo / iQOO 方案）\n" +
-                    "D：单文件 Motion Photo（XMP + 末尾内嵌 MP4）\n\n" +
-                    "生成后请打开系统相册，逐个点开 A/B/C/D，分别确认：是否显示「动态照片 / 实况」标识、能否长按或点击播放动效、能否编辑/更换封面。回到这里按实际表现勾选，再导出报告。\n\n" +
-                    "另外可以选择一张该品牌相机拍的原生实况照片，本页只在本机解析它的 XMP、尾部标记和内嵌 MP4，不会自动上传。"
+                    "D：单文件 Motion Photo（XMP + 末尾内嵌 MP4）\n" +
+                    "E：单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4；OPPO / 一加 / realme 方案）\n\n" +
+                    "生成后请打开系统相册，逐个点开 A/B/C/D/E，分别确认：是否显示「动态照片 / 实况」标识、能否长按或点击播放动效、能否编辑/更换封面。回到这里按实际表现勾选，再导出报告。\n\n" +
+                    "另外可以选择一张该品牌相机拍的原生实况照片，本页只在本机解析它的 XMP、EXIF 标记、尾部标记和内嵌 MP4，不会自动上传。"
             )
         }
 
@@ -501,6 +502,17 @@ private fun generateSamples(ctx: Context): DiagGeneration {
             )
         }.getOrElse { e -> DiagSample("D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）", emptyList(), emptyList(), failNote(e)) }
 
+        // E. 单文件 O Live Photo（OPPO / 一加 / realme 方案）
+        out += runCatching {
+            val eFile = File(work, "E_oppo.jpg")
+            LivePhotoSynth.embedOppo(baseJpg, baseMp4, eFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}E_oppo.jpg", "image/jpeg", eFile)
+            DiagSample(
+                "E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）",
+                listOf("${prefix}E_oppo.jpg"), listOf(uri), "已写入相册（单文件）",
+            )
+        }.getOrElse { e -> DiagSample("E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）", emptyList(), emptyList(), failNote(e)) }
+
         var allColumns: List<String> = emptyList()
         val withRows = out.map { s ->
             val rows = s.uris.mapIndexed { index, uri ->
@@ -608,6 +620,7 @@ private fun suggestionFor(checks: Map<String, SampleChecks>): String {
     val badges = checks.filterValues { it.badge }.keys
     return when {
         "C" in badges -> "VIVO_DUAL（vivo 尾段 + live_photo 字段）"
+        "E" in badges -> "OPPO_MOTION（单文件 O Live Photo：OpCamera XMP + EXIF 标记 + MPF）"
         "D" in badges && "A" !in badges -> "MOTION_PHOTO（单文件 Motion Photo）"
         "A" in badges -> "SAME_NAME_PAIR（同名双文件）"
         else -> "未确认（没有任何候选被勾选实况标识）"
