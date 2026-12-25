@@ -193,9 +193,9 @@ data class Md5Ui(
 /**
  * 实况图合成方式。
  *
- * [AUTO] 跟随 [DeviceProfile] 的品牌自动策略（A / C / D / OPPO 之一）；
- * A / B / C / D 对应实况诊断页的四类候选样本，OPPO 是 OPPO / 一加 / realme 的
- * O Live Photo 单文件方案；这些只在合成页底部的开发者选项里临时覆盖测试，
+ * [AUTO] 跟随 [DeviceProfile] 的品牌自动策略（A / C / D / E 之一）；
+ * A–E 与实况诊断页的五类候选样本一一对应（E 为 OPPO / 一加 / realme 的
+ * O Live Photo 单文件方案）；这些只在合成页底部的开发者选项里临时覆盖测试，
  * 普通用户界面不暴露。
  */
 enum class LiveSynthMode(val code: String, val desc: String) {
@@ -204,7 +204,7 @@ enum class LiveSynthMode(val code: String, val desc: String) {
     B("B", "同名双文件 + live_photo 字段（无尾段）"),
     C("C", "同名双文件 + vivo 尾段 + live_photo 字段"),
     D("D", "单文件 Motion Photo（XMP + 内嵌 MP4）"),
-    OPPO("OPPO", "单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 内嵌 MP4）"),
+    E("E", "单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 内嵌 MP4）"),
 }
 
 /**
@@ -1274,7 +1274,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         get() = when (deviceProfile.strategy) {
             LivePhotoStrategy.VIVO_DUAL -> LiveSynthMode.C
             LivePhotoStrategy.MOTION_PHOTO -> LiveSynthMode.D
-            LivePhotoStrategy.OPPO_MOTION -> LiveSynthMode.OPPO
+            LivePhotoStrategy.OPPO_MOTION -> LiveSynthMode.E
             LivePhotoStrategy.SAME_NAME_PAIR -> LiveSynthMode.A
         }
 
@@ -1413,7 +1413,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 就是 01.jpg + 01.mp4 同名配对，重新合成时直接复用原图，
                     // 比从视频抽帧清晰得多（抽帧会再经历一次有损视频 + JPEG 编码）。
                     // 但用户手动拖过滑杆后，就按滑杆位置抽帧，否则会出现「拖了没生效」。
-                    val singleFile = mode == LiveSynthMode.D || mode == LiveSynthMode.OPPO
+                    val singleFile = mode == LiveSynthMode.D || mode == LiveSynthMode.E
                     val sibling = if (s.imagePath.isBlank() && !s.coverManual) {
                         findSiblingImage(vid, jpegOnly = singleFile)
                     } else null
@@ -1476,7 +1476,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val stem = "${base}_$stamp"
                     if (singleFile) {
                         val out = LivePhotoSynth.uniqueOut(dir, stem)
-                        if (mode == LiveSynthMode.OPPO) {
+                        if (mode == LiveSynthMode.E) {
                             LivePhotoSynth.embedOppo(cover, vid, out)
                         } else {
                             LivePhotoSynth.embed(cover, vid, out)
@@ -1506,7 +1506,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     }
                                 }
                             }
-                            LiveSynthMode.AUTO, LiveSynthMode.D, LiveSynthMode.OPPO -> {}
+                            LiveSynthMode.AUTO, LiveSynthMode.D, LiveSynthMode.E -> {}
                         }
                         files.first()
                     }
