@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -310,6 +311,21 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         color = tone.accent,
                     )
                     Spacer12()
+                    if (u.percent >= 0) {
+                        LinearProgressIndicator(
+                            progress = { u.percent / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = tone.accent,
+                            trackColor = tone.border,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = tone.accent,
+                            trackColor = tone.border,
+                        )
+                    }
+                    Spacer12()
                     Hint(if (u.percent >= 0) "已下载 ${u.percent}%" else "正在下载，请稍候…")
                 }
 
@@ -361,11 +377,16 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             }
 
             Spacer12()
-            val updateBusy = update is UpdateUi.Checking || update is UpdateUi.Downloading
+            // 下载完成待安装时也禁用「检查更新」：否则误触会重新检查并跳回「下载并安装」，
+            // 让已经下好的安装包被绕过去、看起来白下了。
+            val updateBusy = update is UpdateUi.Checking ||
+                update is UpdateUi.Downloading ||
+                update is UpdateUi.Ready
             GhostButton(
-                text = when {
-                    update is UpdateUi.Checking -> "检查中…"
-                    update is UpdateUi.Downloading -> "正在下载更新…"
+                text = when (update) {
+                    is UpdateUi.Checking -> "检查中…"
+                    is UpdateUi.Downloading -> "正在下载更新…"
+                    is UpdateUi.Ready -> "新版本已下载，请先安装"
                     else -> "检查更新"
                 },
                 onClick = vm::checkUpdate,

@@ -1752,16 +1752,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
             }
             _update.value = when (result) {
-                is UpdateChecker.Result.Available -> UpdateUi.Available(
-                    version = result.version,
-                    url = result.downloadUrl,
-                    notes = result.notes,
-                    directApk = result.directApk,
-                )
+                is UpdateChecker.Result.Available -> {
+                    // 已经下载过同一个版本，就别再让用户重下：直接回到可安装状态
+                    val cached = downloadedApkPath(result.version)
+                    if (cached != null) {
+                        UpdateUi.Ready(result.version, cached)
+                    } else {
+                        UpdateUi.Available(
+                            version = result.version,
+                            url = result.downloadUrl,
+                            notes = result.notes,
+                            directApk = result.directApk,
+                        )
+                    }
+                }
                 is UpdateChecker.Result.UpToDate -> UpdateUi.UpToDate
                 is UpdateChecker.Result.Failed -> UpdateUi.Failed(result.reason)
             }
         }
+    }
+
+    /** 已下载的更新包位置；同一版本只有一个文件。 */
+    private fun updateApkFile(version: String): File =
+        File(File(ctx.cacheDir, "updates"), "update-$version.apk")
+
+    /** 本地已有下载完成的同版本安装包、且确认是本人应用时返回路径，否则 null。 */
+    private fun downloadedApkPath(version: String): String? {
+        val f = updateApkFile(version)
+        if (!f.isFile) return null
+        val info = ctx.packageManager.getPackageArchiveInfo(f.absolutePath, 0)
+        return if (info != null && info.packageName == ctx.packageName) f.absolutePath else null
     }
 
     /** 应用内直接下载最新版本的 APK（不跳浏览器），完成后进入可安装状态。 */
@@ -1770,7 +1790,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!cur.directApk) return
         _update.value = UpdateUi.Downloading(cur.version, 0)
         viewModelScope.launch {
-            val dest = File(File(ctx.cacheDir, "updates"), "update-${cur.version}.apk")
+            val dest = updateApkFile(cur.version)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     dest.parentFile?.mkdirs()
@@ -1779,8 +1799,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (s is UpdateUi.Downloading) _update.value = s.copy(percent = pct)
                     }
                     // 只认本应用的包，避免把错误页面 / 其他文件当安装包
-                    val info = ctx.packageManager.getPackageArchiveInfo(dest.absolutePath, 0)
-                    if (info == null || info.packageName != ctx.packageName) {
+                    if (downloadedApkPath(cur.version) == null) {
                         dest.delete()
                         throw IllegalStateException("下载到的文件不是本应用的安装包，请稍后重试。")
                     }
