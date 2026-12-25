@@ -286,9 +286,53 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         Hint(u.notes.take(300))
                     }
                     Spacer12()
-                    GhostButton(
-                        text = "前往下载",
-                        onClick = { uriHandler.openUriSafe(u.url) },
+                    if (u.directApk) {
+                        PrimaryButton(
+                            text = "下载并安装",
+                            onClick = vm::downloadUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        GhostButton(
+                            text = "前往下载页",
+                            onClick = { uriHandler.openUriSafe(u.url) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                is UpdateUi.Downloading -> {
+                    Spacer12()
+                    Text(
+                        "正在下载 ${u.version}…",
+                        fontSize = Font.body,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tone.accent,
+                    )
+                    Spacer12()
+                    Hint(if (u.percent >= 0) "已下载 ${u.percent}%" else "正在下载，请稍候…")
+                }
+
+                is UpdateUi.Ready -> {
+                    Spacer12()
+                    Text(
+                        "新版本 ${u.version} 已下载",
+                        fontSize = Font.body,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tone.accent,
+                    )
+                    Spacer12()
+                    Hint(
+                        if (u.needPermission) {
+                            "请在系统设置中允许本应用「安装未知应用」，返回后再点下面的按钮。"
+                        } else {
+                            "点击安装，按系统提示确认即可，安装后原有数据会保留。"
+                        }
+                    )
+                    Spacer12()
+                    PrimaryButton(
+                        text = "安装更新",
+                        onClick = vm::installUpdate,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -317,10 +361,15 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             }
 
             Spacer12()
+            val updateBusy = update is UpdateUi.Checking || update is UpdateUi.Downloading
             GhostButton(
-                text = if (update is UpdateUi.Checking) "检查中…" else "检查更新",
+                text = when {
+                    update is UpdateUi.Checking -> "检查中…"
+                    update is UpdateUi.Downloading -> "正在下载更新…"
+                    else -> "检查更新"
+                },
                 onClick = vm::checkUpdate,
-                enabled = update !is UpdateUi.Checking,
+                enabled = !updateBusy,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

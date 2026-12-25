@@ -4,6 +4,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 应用内下载新版本 APK 后调起系统安装器所需；真正安装时系统仍会再确认一次 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- 实况诊断测试页读取自己生成的样本行、探测 MediaStore 字段用；
          正式版本移除诊断功能时一并删除。 -->
@@ -115,6 +117,17 @@
             android:exported="false"
             android:label="实况诊断"
             android:theme="@style/Theme.Ytdlp" />
+
+        <!-- 应用内更新：把下载到 cache/updates 的 APK 以 content:// 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

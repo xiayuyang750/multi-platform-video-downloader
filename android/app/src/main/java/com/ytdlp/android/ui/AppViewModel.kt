@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -254,7 +256,24 @@ data class LiveUi(
 sealed interface UpdateUi {
     data object Idle : UpdateUi
     data object Checking : UpdateUi
-    data class Available(val version: String, val url: String, val notes: String) : UpdateUi
+    data class Available(
+        val version: String,
+        val url: String,
+        val notes: String,
+        val directApk: Boolean,
+    ) : UpdateUi
+
+    /** 正在应用内下载 APK；percent 为 -1 表示总长未知，仅表示正在进行 */
+    data class Downloading(val version: String, val percent: Int) : UpdateUi
+
+    /** 安装包已下载到本地，等待调起系统安装器 */
+    data class Ready(
+        val version: String,
+        val path: String,
+        /** 已引导去系统设置授权「安装未知应用」，回来后再点一次安装 */
+        val needPermission: Boolean = false,
+    ) : UpdateUi
+
     data object UpToDate : UpdateUi
     data class Failed(val reason: String) : UpdateUi
 }
@@ -1721,7 +1740,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 具体的中文原因，这里原样透传给界面。
      */
     fun checkUpdate() {
-        if (_update.value is UpdateUi.Checking) return
+        if (_update.value is UpdateUi.Checking || _update.value is UpdateUi.Downloading) return
         _update.value = UpdateUi.Checking
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -1737,10 +1756,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     version = result.version,
                     url = result.downloadUrl,
                     notes = result.notes,
+                    directApk = result.directApk,
                 )
                 is UpdateChecker.Result.UpToDate -> UpdateUi.UpToDate
                 is UpdateChecker.Result.Failed -> UpdateUi.Failed(result.reason)
             }
+        }
+    }
+
+    /** 应用内直接下载最新版本的 APK（不跳浏览器），完成后进入可安装状态。 */
+    fun downloadUpdate() {
+        val cur = _update.value as? UpdateUi.Available ?: return
+        if (!cur.directApk) return
+        _update.value = UpdateUi.Downloading(cur.version, 0)
+        viewModelScope.launch {
+            val dest = File(File(ctx.cacheDir, "updates"), "update-${cur.version}.apk")
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    dest.parentFile?.mkdirs()
+                    UpdateChecker.downloadApk(cur.url, dest) { pct ->
+                        val s = _update.value
+                        if (s is UpdateUi.Downloading) _update.value = s.copy(percent = pct)
+                    }
+                    // 只认本应用的包，避免把错误页面 / 其他文件当安装包
+                    val info = ctx.packageManager.getPackageArchiveInfo(dest.absolutePath, 0)
+                    if (info == null || info.packageName != ctx.packageName) {
+                        dest.delete()
+                        throw IllegalStateException("下载到的文件不是本应用的安装包，请稍后重试。")
+                    }
+                }
+            }
+            _update.value = result.fold(
+                onSuccess = { UpdateUi.Ready(cur.version, dest.absolutePath) },
+                onFailure = { UpdateUi.Failed(it.message ?: "下载更新失败，请稍后重试。") },
+            )
+        }
+    }
+
+    /** 调起系统安装器安装已下载的 APK；未授权「安装未知应用」时先去系统设置。 */
+    fun installUpdate() {
+        val cur = _update.value as? UpdateUi.Ready ?: return
+        val file = File(cur.path)
+        if (!file.isFile) {
+            _update.value = UpdateUi.Failed("安装包已不存在，请重新检查更新并下载。")
+            return
+        }
+        if (!ctx.packageManager.canRequestPackageInstalls()) {
+            _update.value = cur.copy(needPermission = true)
+            runCatching {
+                ctx.startActivity(
+                    Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${ctx.packageName}"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return
+        }
+        if (cur.needPermission) _update.value = cur.copy(needPermission = false)
+        runCatching {
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        }.onFailure {
+            _update.value = UpdateUi.Failed(
+                "无法调起系统安装器：${it.message ?: it.javaClass.simpleName}"
+            )
         }
     }
 

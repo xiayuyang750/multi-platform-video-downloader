@@ -1,6 +1,7 @@
 package com.ytdlp.android.engine
 
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -32,6 +33,8 @@ object UpdateChecker {
             val version: String,
             val downloadUrl: String,
             val notes: String,
+            /** downloadUrl 是否 APK 直链；false 时只能打开发布页 */
+            val directApk: Boolean,
         ) : Result
 
         /** 已是最新 */
@@ -105,22 +108,82 @@ object UpdateChecker {
 
         // 优先给 apk 直链；没有附件的 release 就退回 release 页面
         var downloadUrl = body.optString("html_url")
+        var apkUrl = ""
         val assets = body.optJSONArray("assets")
         if (assets != null) {
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
                 if (a.optString("name").endsWith(".apk", ignoreCase = true)) {
-                    downloadUrl = a.optString("browser_download_url").ifBlank { downloadUrl }
+                    apkUrl = a.optString("browser_download_url")
                     break
                 }
             }
         }
+        if (apkUrl.isNotBlank()) downloadUrl = apkUrl
 
         return Result.Available(
             version = latest,
             downloadUrl = downloadUrl,
             notes = body.optString("body").trim(),
+            directApk = apkUrl.isNotBlank(),
         )
+    }
+
+    /**
+     * 把 APK 下载到 dest。**阻塞调用**，必须在 IO 线程执行。
+     *
+     * @param onProgress 已下载百分比 0..100；服务器没给总长时传 -1（只表示“在动”）。
+     */
+    fun downloadApk(url: String, dest: File, onProgress: (Int) -> Unit) {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "ytdlp-android-update-check")
+            setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
+            connectTimeout = 15_000
+            readTimeout = 30_000
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("下载链接返回 HTTP $code，请稍后重试。")
+            val total = conn.contentLengthLong
+            val tmp = File(dest.parentFile, dest.name + ".part")
+            if (tmp.exists()) tmp.delete()
+            var lastPct = -2
+            var lastEmit = 0L
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var done = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        if (total > 0) {
+                            val pct = ((done * 100) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(pct)
+                            }
+                        } else if (done - lastEmit >= 256 * 1024) {
+                            lastEmit = done
+                            onProgress(-1)
+                        }
+                    }
+                }
+            }
+            if (tmp.length() < 1024L * 1024) {
+                tmp.delete()
+                throw IllegalStateException("下载到的文件不完整，请稍后重试。")
+            }
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /**
