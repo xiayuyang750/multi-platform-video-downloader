@@ -25,17 +25,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,7 +45,6 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -99,17 +95,13 @@ fun Md5Screen(vm: AppViewModel, modifier: Modifier = Modifier) {
         ActivityResultContracts.PickVisualMedia()
     ) { onPicked(it) }
 
-    // ---- 权限门 ----
-    // 没有「文件管理权限」（Android 11 起叫「所有文件访问权限」）时，这个功能是做不成的：
-    // 读不到你选中的媒体、也写不进公共下载目录（没授权时引擎会把产物退到应用私有目录，
-    // 文件管理器里根本找不到）。所以「选视频 / 选图片 / 保存文件」三个动作前面都加一道门：
-    // 缺权限就先弹窗把用户引到系统设置页，授权回来再点一次即可。
+    // ---- 未授权时的提示（不拦截）----
+    // 选素材走系统相册选择器，本身不需要存储权限；真正受「文件管理权限」影响的只有
+    // 「保存文件」这一步 —— 未授权时引擎会把产物退到应用私有目录。和下载一样不拦截，
+    // 只在保存前弹一次说明，用户选「继续保存」就照常执行。
     val needPerm by vm.needStoragePermission.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    var showGate by rememberSaveable { mutableStateOf(false) }
-    fun gated(go: () -> Unit) {
-        if (needPerm) showGate = true else go()
-    }
+    val requestStorage = rememberStorageAccessRequest { vm.refreshStoragePermission() }
+    var showSavePrompt by remember { mutableStateOf(false) }
 
     Column(
         modifier
@@ -123,47 +115,41 @@ fun Md5Screen(vm: AppViewModel, modifier: Modifier = Modifier) {
             Md5Stage.Entry -> EntryStage(
                 state,
                 onPickVideo = {
-                    gated {
-                        pickVideo.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                        )
-                    }
+                    pickVideo.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
                 },
                 onPickImage = {
-                    gated {
-                        pickImage.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
+                    pickImage.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
                 },
             )
             Md5Stage.Detail -> DetailStage(state, vm)
-            Md5Stage.Result -> ResultStage(state, vm, onSave = { gated { vm.saveMd5Result() } })
+            Md5Stage.Result -> ResultStage(
+                state, vm,
+                onSave = {
+                    if (needPerm) showSavePrompt = true else vm.saveMd5Result()
+                },
+            )
         }
     }
 
-    if (showGate) {
-        AlertDialog(
-            onDismissRequest = { showGate = false },
-            title = { Text("需要文件管理权限", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "选好的媒体要读写和处理，改完的文件还要存进公共下载目录 —— 这两件事都需要" +
-                        "系统的「文件管理权限」（Android 11 起叫「所有文件访问权限」）。\n\n" +
-                        "没开这个权限时，产物只能落到应用私有目录，文件管理器里看不到。" +
-                        "到设置里打开它，再回来点一次就能继续。",
-                    fontSize = Font.body,
-                )
+    if (showSavePrompt) {
+        StoragePermDialog(
+            message = "授予后，改好的文件会保存到系统「下载」目录，相册和文件管理器都能看到。\n\n" +
+                "未授权时继续保存，文件会存到应用私有目录，相册和文件管理器里看不到；" +
+                "之后授权并重新保存才会存到系统「下载」目录。",
+            continueText = "继续保存",
+            onGoAuthorize = {
+                showSavePrompt = false
+                requestStorage()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showGate = false
-                    openStorageSettings(context)
-                }) { Text("去授权", color = tone.accent) }
+            onContinue = {
+                showSavePrompt = false
+                vm.saveMd5Result()
             },
-            dismissButton = {
-                TextButton(onClick = { showGate = false }) { Text("取消", color = tone.textMuted) }
-            },
+            onDismiss = { showSavePrompt = false },
         )
     }
 }
@@ -315,13 +301,12 @@ private fun ResultStage(state: Md5Ui, vm: AppViewModel, onSave: () -> Unit) {
         )
         PrimaryButton(
             text = if (state.working) "保存中…" else "保存文件",
-            // 走权限门：没有文件管理权限就先弹窗，别让用户以为存好了、其实存进了私有目录
             onClick = onSave,
             enabled = !state.working,
             modifier = Modifier.weight(1f),
         )
     }
-    Hint("保存会另存一份新文件到下载目录，原文件保持不动。")
+    Hint("保存会另存一份新文件到「下载」目录（未授权时暂存应用私有目录），原文件保持不动。")
 }
 
 /** 详情页信息表：时长（只有视频）/ 大小 / 分辨率 / MD5。 */

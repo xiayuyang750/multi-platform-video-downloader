@@ -1179,8 +1179,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 保存成品：复制进输出目录，并让相册收录它。
      *
-     * 输出目录问引擎要，不自己拼路径 —— 没拿到存储权限时引擎会把目录退到应用私有
-     * 目录，界面照它说的显示，用户才知道该去哪儿找。
+     * 输出目录问引擎要，不自己拼路径 —— 没拿到文件管理权限时引擎会把目录退到应用
+     * 私有目录，界面照它说的显示并标明位置，用户才知道该去哪儿找。
      */
     fun saveMd5Result() {
         val result = _md5.value.result ?: return
@@ -1189,13 +1189,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _md5.value = _md5.value.copy(working = true, error = "", notice = null)
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dir = Engine.settings(ctx).outputDir
-                    Md5Media.save(ctx, File(result.path), dir)
+                    val settings = Engine.settings(ctx)
+                    Md5Media.save(ctx, File(result.path), settings.outputDir) to
+                        settings.outputDirIsFallback
                 }
             }
             _md5.value = r.fold(
-                onSuccess = {
-                    _md5.value.copy(working = false, notice = "已保存到 ${it.absolutePath}")
+                onSuccess = { (file, fallback) ->
+                    val suffix = if (fallback) "（应用私有目录，相册和文件管理器看不到）" else ""
+                    _md5.value.copy(working = false, notice = "已保存到 ${file.absolutePath}$suffix")
                 },
                 onFailure = { _md5.value.copy(working = false, error = it.message ?: "保存失败") },
             )
@@ -1326,11 +1328,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         }
-        val id = mediaId(collection, f) ?: run {
+        // 公共目录里的产物相册已收录，走相册最自然；未授权时产物落在应用私有目录，
+        // 相册不会收录也查不到记录，这时改用 FileProvider 临时授权给系统查看器打开。
+        val uri = mediaId(collection, f)?.let {
+            android.content.ContentUris.withAppendedId(collection, it)
+        } ?: runCatching {
+            FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
+        }.getOrNull()
+        if (uri == null) {
             _live.value = _live.value.copy(error = "相册还没收录这个文件，稍等一下再点")
             return
         }
-        val uri = android.content.ContentUris.withAppendedId(collection, id)
         runCatching {
             ctx.startActivity(
                 android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
@@ -1400,9 +1408,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _live.value = s.copy(working = true, error = "", notice = null)
             val mode = if (s.synthMode == LiveSynthMode.AUTO) liveAutoMode else s.synthMode
+            var fallback = false
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dir = File(Engine.settings(ctx).outputDir).apply { mkdirs() }
+                    val settings = Engine.settings(ctx)
+                    fallback = settings.outputDirIsFallback
+                    val dir = File(settings.outputDir).apply { mkdirs() }
 
                     // 封面：用户选了图就用它，但**必须与视频同画幅**。
                     // 注意是画幅比例，不是像素尺寸：手机拍的 2160×3840 和导出/下载的
@@ -1514,9 +1525,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             _live.value = r.fold(
                 onSuccess = {
+                    val suffix = if (fallback) "（应用私有目录，相册和文件管理器看不到）" else ""
                     _live.value.copy(
                         working = false,
-                        notice = "已保存到 ${it.absolutePath}",
+                        notice = "已保存到 ${it.absolutePath}$suffix",
                         savedPath = it.absolutePath,
                     )
                 },

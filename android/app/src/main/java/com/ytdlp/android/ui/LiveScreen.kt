@@ -21,14 +21,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,16 +104,16 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> uri?.let(vm::pickLiveVideo) }
 
-    // 产物要写进公共下载目录并让相册收录，没「文件管理权限」时做不成，
-    // 所以三个动作前都加一道门（与 MD5 页一致）。
+    // 选素材走系统选择器不需要存储权限；受「文件管理权限」影响的只有保存那一步
+    // （未授权时引擎会把产物退到应用私有目录）。和下载一样不拦截，只在合成保存前
+    // 弹一次说明，用户选「继续合成」就照常执行。授权后产物才落系统「下载」目录。
     val needPerm by vm.needStoragePermission.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    var showGate by rememberSaveable { mutableStateOf(false) }
+    val requestStorage = rememberStorageAccessRequest { vm.refreshStoragePermission() }
+    var showSavePrompt by rememberSaveable { mutableStateOf(false) }
     var devOpen by rememberSaveable { mutableStateOf(false) }
     // 封面帧默认折叠成一行摘要，避免把「合成并保存 / 查看合成结果」挤出第一屏
     var coverOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state.videoRev) { coverOpen = false }
-    val gated: (() -> Unit) -> Unit = { go -> if (needPerm) showGate = true else go() }
 
     Column(
         modifier
@@ -143,7 +141,7 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 buttonText = if (state.imageLabel.isBlank()) "选择图片" else "重选图片",
                 onClear = if (state.imagePath.isBlank()) null else ({ vm.clearLiveImage() }),
             ) {
-                gated { pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
         }
 
@@ -158,7 +156,7 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 buttonText = if (state.videoLabel.isBlank()) "选择视频" else "重选视频",
                 onClear = null,
             ) {
-                gated { pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+                pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
             }
         }
 
@@ -245,7 +243,7 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
         ) {
             PrimaryButton(
                 text = if (state.working) "处理中…" else "合成并保存",
-                onClick = { gated { vm.saveLive() } },
+                onClick = { if (needPerm) showSavePrompt = true else vm.saveLive() },
                 modifier = Modifier.weight(1f),
                 // 只要求视频：图片是可选的，不选就用上方滑杆选中的封面帧（默认中点）
                 enabled = !state.working && state.videoPath.isNotBlank(),
@@ -334,30 +332,21 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
         }
     }
 
-    if (showGate) {
-        AlertDialog(
-            onDismissRequest = { showGate = false },
-            title = { Text("需要文件管理权限", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "成品要写进公共下载目录、还要让相册收录它 —— 这两件事都需要系统的" +
-                        "「文件管理权限」（Android 11 起叫「所有文件访问权限」）。\n\n" +
-                        "没开这个权限时，产物只能落到应用私有目录，相册里看不到。" +
-                        "到设置里打开它，再回来点一次就能继续。",
-                    fontSize = Font.body,
-                )
+    if (showSavePrompt) {
+        StoragePermDialog(
+            message = "授予后，合成好的实况图会保存到系统「下载」目录，相册能直接看到。\n\n" +
+                "未授权时继续合成，文件会存到应用私有目录，相册和文件管理器里看不到；" +
+                "之后授权并重新合成才会存到系统「下载」目录。",
+            continueText = "继续合成",
+            onGoAuthorize = {
+                showSavePrompt = false
+                requestStorage()
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showGate = false
-                    openStorageSettings(context)
-                }) { Text("去授权", color = tone.accent) }
+            onContinue = {
+                showSavePrompt = false
+                vm.saveLive()
             },
-            dismissButton = {
-                TextButton(onClick = { showGate = false }) {
-                    Text("取消", color = tone.textMuted)
-                }
-            },
+            onDismiss = { showSavePrompt = false },
         )
     }
 }

@@ -48,6 +48,7 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
+    val requestStorage = rememberStorageAccessRequest { vm.refreshStoragePermission() }
 
     // Cookie 用系统文件选择器挑，但**不**把 SAF 的 URI 交给引擎 ——
     // yt-dlp 走的是普通文件 API，读不了 content:// 这种 URI。
@@ -134,7 +135,14 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 Spacer12()
                 Hint(
                     "当前存到了应用私有目录，相册和文件管理器看不到" +
-                        "（系统「下载」目录需要存储权限）。文件只能通过应用内分享导出。"
+                        "（存到系统「下载」目录需要「所有文件访问权限」）。\n" +
+                        "授予权限后，重新保存或下载才会落到系统「下载」目录。"
+                )
+                Spacer12()
+                GhostButton(
+                    text = "去授权",
+                    onClick = requestStorage,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

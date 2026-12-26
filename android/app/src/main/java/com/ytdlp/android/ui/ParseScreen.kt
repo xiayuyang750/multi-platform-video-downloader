@@ -3,10 +3,7 @@ package com.ytdlp.android.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -104,6 +101,12 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val uriHandler = LocalUriHandler.current
     val context = LocalContext.current
+    val requestStorage = rememberStorageAccessRequest { vm.refreshStoragePermission() }
+    // 未授权时点下载先弹一次说明（不拦截）：选「继续下载」照常执行，文件落到应用私有目录
+    var pendingDownload by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun downloadAfterPrompt(action: () -> Unit) {
+        if (needStoragePerm) pendingDownload = action else action()
+    }
 
     // 输入框聚焦柔光、边框与原生编辑行为都收进 LinkInput 里（见文件末尾）。
 
@@ -153,21 +156,23 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
         if (needStoragePerm) {
             Card {
                 Text(
-                    "建议授予存储权限",
+                    "建议授予文件管理权限",
                     fontSize = Font.cardTitle,
                     fontWeight = FontWeight.SemiBold,
                     color = tone.text,
                 )
                 Spacer12()
                 Hint(
-                    "授予后，下载的视频会保存到系统的「下载」目录，用文件管理器就能找到。\n" +
-                        "不授予也能正常使用 —— 但文件会存进应用私有目录，文件管理器看不到，" +
-                        "只能通过应用内分享导出。"
+                    "授予后，下载的视频、图集、实况和 BGM 会保存到系统的「下载」目录，" +
+                        "相册和文件管理器都能看到。\n" +
+                        "不授予也能正常解析和下载 —— 但文件会存进应用私有目录，" +
+                        "相册和文件管理器看不到（已下载的内容仍可在「历史」里播放）；" +
+                        "授权后重新下载才会存到系统「下载」目录。"
                 )
                 Spacer12()
                 GhostButton(
                     text = "去授权",
-                    onClick = { openStorageSettings(context) },
+                    onClick = requestStorage,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -309,18 +314,38 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         onToggleRewriteMd5 = { vm.setRewriteMd5(it) },
                         galleryAuthorFolder = settings.settings?.galleryAuthorFolder == true,
                         onToggleGalleryAuthorFolder = { vm.setGalleryAuthorFolder(it) },
-                        onDownload = { spec -> vm.startDownload(state.video, spec = spec) },
+                        onDownload = { spec ->
+                            downloadAfterPrompt { vm.startDownload(state.video, spec = spec) }
+                        },
                         onDownloadPage = { index, spec ->
-                            vm.startDownload(state.video, index, spec)
+                            downloadAfterPrompt { vm.startDownload(state.video, index, spec) }
                         },
                         onCopy = { vm.copyText(state.video.sourceUrl) },
                         onOpenSource = { uriHandler.openUriSafe(state.video.sourceUrl) },
-                        onDownloadBgm = { vm.downloadBgm(state.video) },
+                        onDownloadBgm = { downloadAfterPrompt { vm.downloadBgm(state.video) } },
                         onClear = vm::clearParse,
                     )
                 }
             }
         }
+    }
+
+    pendingDownload?.let { action ->
+        StoragePermDialog(
+            message = "授予后，下载的文件会保存到系统「下载」目录，相册和文件管理器都能看到。\n\n" +
+                "未授权时继续下载，文件会存到应用私有目录，相册和文件管理器里看不到；" +
+                "之后授权并重新下载才会存到系统「下载」目录。",
+            continueText = "继续下载",
+            onGoAuthorize = {
+                pendingDownload = null
+                requestStorage()
+            },
+            onContinue = {
+                pendingDownload = null
+                action()
+            },
+            onDismiss = { pendingDownload = null },
+        )
     }
 }
 
@@ -804,27 +829,6 @@ private fun BodyBlock(text: String) {
             }
         }
     }
-}
-
-/**
- * 跳到系统的「所有文件访问权限」设置页。
- *
- * 这是特殊权限，不能用 requestPermissions 申请，只能让用户手动开。
- * 部分国产 ROM 没有这个页面会抛 ActivityNotFoundException —— 那时退回
- * 应用详情页，用户也能在那里找到权限入口。
- */
-internal fun openStorageSettings(context: Context) {
-    val pkg = Uri.parse("package:${context.packageName}")
-    val direct = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkg)
-    } else {
-        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
-    }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-    runCatching { context.startActivity(direct) }
-        .onFailure { runCatching { context.startActivity(fallback) } }
 }
 
 /**

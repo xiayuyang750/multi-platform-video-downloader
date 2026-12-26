@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -121,11 +122,24 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
         if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportJson(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns)
     }
 
-    val readPermission = if (Build.VERSION.SDK_INT >= 33) {
-        Manifest.permission.READ_MEDIA_IMAGES
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
+    // 完整报告要读回这些样本在系统媒体库里的收录情况和字段，所以必须先拿到读取权限。
+    // Android 13+ 图片和视频是两个独立权限（样本里既有 jpg 也有 mp4，缺一个字段就缺一半），
+    // Android 12 及以下统一是 READ_EXTERNAL_STORAGE。
+    val requiredPermissions = remember {
+        if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
     }
+    fun hasReadPermission(): Boolean = requiredPermissions.all {
+        context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+    }
+    var permDialog by remember { mutableStateOf(false) }
+    var permDenied by remember { mutableStateOf(false) }
 
     val startGeneration = {
         busy = true
@@ -147,10 +161,17 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        // 即使拒绝读取权限，样本仍然能写入；只是媒体库字段读取会记录失败原因。
-        startGeneration()
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        // 重新查一遍系统状态再判断：Android 14+ 用户可能只选了「部分照片」，
+        // 此时 READ_MEDIA_IMAGES 仍算拒绝，读不到自己生成的样本。
+        if (hasReadPermission()) {
+            permDenied = false
+            startGeneration()
+        } else {
+            permDenied = true
+            status = ""
+        }
     }
 
     val nativePicker = rememberLauncherForActivityResult(
@@ -238,7 +259,7 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     "D：单文件 Motion Photo（XMP + 末尾内嵌 MP4）\n" +
                     "E：单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4；OPPO / 一加 / realme 方案）\n\n" +
                     "生成后请打开系统相册，逐个点开 A/B/C/D/E，分别确认：是否显示「动态照片 / 实况」标识、能否长按或点击播放动效、能否编辑/更换封面。回到这里按实际表现勾选，再导出报告。\n\n" +
-                    "另外可以选择一张该品牌相机拍的原生实况照片，本页只在本机解析它的 XMP、EXIF 标记、尾部标记和内嵌 MP4，不会自动上传。"
+                    "另外可以选择一张该品牌相机拍的原生实况照片，用来解析它的 XMP、EXIF 标记、尾部标记和内嵌 MP4。"
             )
         }
 
@@ -316,11 +337,18 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 text = if (busy) "处理中…" else "生成测试样本并读取媒体库字段",
                 enabled = !busy,
                 onClick = {
-                    val granted = context.checkSelfPermission(readPermission) == PackageManager.PERMISSION_GRANTED
-                    if (granted) startGeneration() else permissionLauncher.launch(readPermission)
+                    if (hasReadPermission()) {
+                        permDenied = false
+                        startGeneration()
+                    } else {
+                        permDialog = true
+                    }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (permDenied) {
+                Hint("未授予照片和视频访问权限，读不到媒体库字段，生成不了完整报告。点上方按钮可重新授权。")
+            }
             GhostButton(
                 text = "复制诊断报告",
                 enabled = reportMd.isNotBlank() && !busy,
@@ -386,6 +414,37 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
         if (status.isNotBlank()) {
             Text(status, fontSize = Font.hint, color = tone.accent)
+        }
+
+        if (permDialog) {
+            AlertDialog(
+                onDismissRequest = { permDialog = false },
+                title = {
+                    Text("需要授予照片和视频访问权限", fontWeight = FontWeight.SemiBold)
+                },
+                text = {
+                    Text(
+                        "完整报告需要读取系统媒体库中这几组样本的收录情况和字段，" +
+                            "用来判断相册有没有把它们识别为实况。\n\n" +
+                            "没有这个权限只能写入样本、读不到判定依据，报告会不完整，" +
+                            "所以生成前需要先授权。\n\n" +
+                            "如果系统弹出选择窗口，请选「允许访问全部照片和视频」——" +
+                            "只选部分照片读不到本页生成的样本。",
+                        fontSize = Font.body,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        permDialog = false
+                        permissionLauncher.launch(requiredPermissions)
+                    }) { Text("去授权", color = tone.accent) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { permDialog = false }) {
+                        Text("取消", color = tone.textMuted)
+                    }
+                },
+            )
         }
 
         if (reportMd.isNotBlank()) {

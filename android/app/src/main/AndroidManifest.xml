@@ -15,6 +15,12 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Android 8–10 写公共「下载」目录要的是这个运行时权限；Android 11+ 改走
+         MANAGE_EXTERNAL_STORAGE，所以只在旧版本声明，避免新系统多要一个敏感权限。 -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+
     <!--
       「所有文件访问权限」：yt-dlp 走普通文件 API 写文件，而 Android 11+
       的分区存储不让应用直接用路径写公共目录。没有它就只能落到应用私有目录

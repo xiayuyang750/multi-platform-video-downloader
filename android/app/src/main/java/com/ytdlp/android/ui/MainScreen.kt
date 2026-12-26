@@ -91,6 +91,7 @@ fun MainScreen(vm: AppViewModel) {
     var tab by rememberSaveable { mutableStateOf(Tab.Parse) }
     val download by vm.download.collectAsStateWithLifecycle()
     val license by vm.license.collectAsStateWithLifecycle()
+    val needStoragePerm by vm.needStoragePermission.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     // 激活成功 / 清除授权这类一次性提示，用底部提示条显示，不打断当前操作
@@ -128,7 +129,11 @@ fun MainScreen(vm: AppViewModel) {
             Column {
                 // 下载条压在导航栏上方：它在网页端是固定的底部条，
                 // 安卓上放这里既不挡内容也不会被系统手势条遮住
-                DownloadBar(download, onDismiss = vm::dismissDownload)
+                DownloadBar(
+                    download,
+                    onDismiss = vm::dismissDownload,
+                    fallback = needStoragePerm,
+                )
                 NavigationBar(containerColor = tone.surface) {
                     Tab.entries.forEach { t ->
                         NavigationBarItem(
@@ -231,7 +236,7 @@ private fun savedFileName(state: Download): String {
  * 动画只围绕完成态，新任务到来时（isDone 变回 false）旧动画自动取消、恢复常态显示。
  */
 @Composable
-private fun DownloadBar(state: Download, onDismiss: () -> Unit) {
+private fun DownloadBar(state: Download, onDismiss: () -> Unit, fallback: Boolean) {
     val visible = state.active || state.isDone || state.isError
     val alpha = remember { Animatable(1f) }
 
@@ -273,12 +278,12 @@ private fun DownloadBar(state: Download, onDismiss: () -> Unit) {
                 }
             }
     ) {
-        DownloadBarContent(state, onDismiss)
+        DownloadBarContent(state, onDismiss, fallback)
     }
 }
 
 @Composable
-private fun DownloadBarContent(state: Download, onDismiss: () -> Unit) {
+private fun DownloadBarContent(state: Download, onDismiss: () -> Unit, fallback: Boolean) {
     // 进行中铺品牌渐变（这是全应用最显眼的「标识位」），出错换 danger 纯色 ——
     // 失败不该长成品牌的样子，红得干脆才对
     val fill = if (state.isError) Modifier.background(tone.danger) else Modifier.background(brandBrush)
@@ -317,7 +322,12 @@ private fun DownloadBarContent(state: Download, onDismiss: () -> Unit) {
                 // 进行中给速度与剩余时间
                 val detail = when {
                     state.isError -> state.message.lineSequence().firstOrNull().orEmpty()
-                    state.isDone -> savedFileName(state)
+                    // 未授权时产物落在应用私有目录，括号里说明一句，免得用户去相册/文件管理器找不到
+                    state.isDone -> if (fallback) {
+                        "${savedFileName(state)}（应用私有目录，相册和文件管理器看不到）"
+                    } else {
+                        savedFileName(state)
+                    }
                     state.active -> listOfNotNull(
                         percentLabel(state.percent).takeIf { it.isNotBlank() },
                         formatSpeed(state.speed).takeIf { it.isNotBlank() },

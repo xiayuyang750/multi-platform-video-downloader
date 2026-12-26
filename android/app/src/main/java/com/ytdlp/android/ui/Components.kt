@@ -1,5 +1,13 @@
 package com.ytdlp.android.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
@@ -19,20 +27,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -380,4 +392,81 @@ fun Spacer12() = Box(Modifier.height(12.dp))
 fun androidx.compose.ui.platform.UriHandler.openUriSafe(url: String) {
     if (url.isBlank()) return
     runCatching { openUri(url) }
+}
+
+/**
+ * 跳到系统的「所有文件访问权限」设置页（Android 11+）。
+ *
+ * 这是特殊权限，不能用 requestPermissions 申请，只能让用户手动开。
+ * 部分国产 ROM 没有这个页面会抛 ActivityNotFoundException —— 那时退回
+ * 应用详情页，用户也能在那里找到权限入口。Android 10 及以下直接进应用详情页。
+ */
+internal fun openStorageSettings(context: Context) {
+    val pkg = Uri.parse("package:${context.packageName}")
+    val direct = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkg)
+    } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+    }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    runCatching { context.startActivity(direct) }
+        .onFailure { runCatching { context.startActivity(fallback) } }
+}
+
+/**
+ * 返回一个「申请文件管理权限」的动作。
+ *
+ * Android 11+ 的「所有文件访问权限」是特殊权限，只能跳系统设置页手动开启；
+ * Android 10 及以下（清单里声明了 maxSdk=29 的 WRITE_EXTERNAL_STORAGE）直接弹
+ * 运行时授权框。用户拒绝时退回应用详情页，仍可手动打开。
+ * 授权结果由 MainScreen 的 ON_RESUME 监听统一刷新，[onResult] 供需要立即
+ * 更新的页面补充处理。
+ */
+@Composable
+fun rememberStorageAccessRequest(onResult: () -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val latestOnResult by rememberUpdatedState(onResult)
+    val legacyLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        latestOnResult()
+        if (!granted) openStorageSettings(context)
+    }
+    return {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            legacyLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            openStorageSettings(context)
+        }
+    }
+}
+
+/**
+ * 未授予「文件管理权限」时的确认弹窗（不拦截）。
+ *
+ * 下载 / 保存 MD5 成品 / 合成实况图在没有该权限时仍然可以执行，只是产物会落到
+ * 应用私有目录（相册和文件管理器看不到）。弹窗在动作之前把原因讲清楚，让用户选
+ * 「去授权」还是「继续」；「继续」永远可用，不会把功能卡死。
+ */
+@Composable
+fun StoragePermDialog(
+    message: String,
+    continueText: String,
+    onGoAuthorize: () -> Unit,
+    onContinue: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("未授予文件管理权限", fontWeight = FontWeight.SemiBold) },
+        text = { Text(message, fontSize = Font.body) },
+        confirmButton = {
+            TextButton(onClick = onGoAuthorize) { Text("去授权", color = tone.accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onContinue) { Text(continueText, color = tone.textMuted) }
+        },
+    )
 }

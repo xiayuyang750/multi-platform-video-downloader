@@ -2,4 +2,7 @@
 <paths>
     <!-- 应用内更新把新版本 APK 下载到 cache/updates，经 FileProvider 交给系统安装器 -->
     <cache-path name="updates" path="updates/" />
+    <!-- 未授权时下载 / 合成 / 改 MD5 的产物会落到 filesDir/Download（应用私有目录）。
+         这类文件相册不收录，用临时 content:// 授权交给系统查看器打开。 -->
+    <files-path name="private_downloads" path="Download/" />
 </paths>
