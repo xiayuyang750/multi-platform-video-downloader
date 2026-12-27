@@ -5,10 +5,13 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ytdlp.android.ui.AppViewModel
@@ -27,12 +30,24 @@ class MainActivity : ComponentActivity() {
     /** 待处理的分享链接。onNewIntent 和 onCreate 都可能写入，用 State 让界面感知。 */
     private var sharedUrl by mutableStateOf<String?>(null)
 
+    /** 硬拦截原因（签名不符 / 注入框架 / 调试器）；非空时整个应用不可用。 */
+    private var blockedReason by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         sharedUrl = extractUrl(intent)
 
+        // v2.2.2 防逆向：签名不符、注入框架（Frida/Xposed 等）、调试器附加直接拦截，
+        // 不进入任何业务界面；onResume 会再复查一次，运行中被附加也能拦住。
+        blockedReason = SecurityGuard.hardBlockReason(applicationContext).ifBlank { null }
+
         setContent {
+            val reason = blockedReason
+            if (reason != null) {
+                YtdlpTheme { SecurityBlockScreen(reason) }
+                return@setContent
+            }
             // ViewModel 必须比 YtdlpTheme 先取到：外观偏好在 VM 里，而主题是
             // 整个界面的最外层包装。顺序反了就拿不到状态，切换外观不会生效。
             val vm: AppViewModel = viewModel()
@@ -55,6 +70,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (blockedReason != null) return
+        val reason = SecurityGuard.hardBlockReason(applicationContext, refresh = true)
+        if (reason.isNotBlank()) blockedReason = reason
+    }
+
     /** singleTop 模式下再次分享会走这里，而不是重建 Activity。 */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -66,6 +88,22 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != Intent.ACTION_SEND) return null
         val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
         return firstUrl(text)
+    }
+}
+
+/** 硬拦截时的全屏提示界面。 */
+@androidx.compose.runtime.Composable
+private fun SecurityBlockScreen(reason: String) {
+    androidx.compose.foundation.layout.Box(
+        modifier = androidx.compose.ui.Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = androidx.compose.ui.Alignment.Center,
+    ) {
+        androidx.compose.material3.Text(
+            reason,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
     }
 }
 

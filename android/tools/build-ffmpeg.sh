@@ -1,34 +1,60 @@
 #!/usr/bin/env bash
-# 交叉编译 Android 版 ffmpeg（arm64-v8a），供 yt-dlp 做 DASH 音视频合流。
+# 交叉编译 Android 版 ffmpeg（arm64-v8a / armeabi-v7a），供 yt-dlp 合流与实况抽帧 / 转 GIF 使用。
 #
-# 为什么自己编：此前用的是第三方预编译的 libffmpeg.so，来源不可追溯。
-# 这个二进制带着完整的文件读写和网络能力，会随 APK 装进用户手机，
-# 来源不明的二进制不该进最终产物 —— 所以改成用本机 NDK 自编。
+# v2.2.2 瘦身 + 32 位兼容：
+#   1) 改为最小化构建（--disable-everything + 按需启用组件）。原来整包构建产出的
+#      libffmpeg.so 有 14.6 MB，占 APK 一半；实际用到的只有：
+#        - 音视频合流：mov/matroska/flv/mpegts 等解复用 + mp4/mov/ipod 封装（-c copy，不解码）
+#        - 封面抽帧：h264/hevc/vp9/... 解码 → mjpeg 编码 → 单帧图片输出
+#        - X 动图转 GIF：h264 解码 + fps/split/palettegen/paletteuse 滤镜 + gif 编码
+#        - MD5 重封装：容器 copy 写 metadata
+#        - 裁剪备用路线：mp4 流复制
+#   2) 支持 armeabi-v7a：用法 `build-ffmpeg.sh [arm64-v8a|armeabi-v7a]`（默认 arm64-v8a）。
 #
-# 为什么只编 ffmpeg 一个程序、不要 ffprobe / ffplay：
-# 静态链接下每多一个程序就多一整份 libav* 代码，体积近乎翻倍。
-# 而 yt-dlp 只有在找不到 ffprobe 时打一条警告，功能不受影响
-# （阶段 1c 实测：原生库目录里只有 libffmpeg.so，B站 DASH 合流正常）。
+# 注意：本构建仍为 --disable-gpl，**没有 H.264 编码器**（无 libx264）。实况视频裁剪的
+# 精确重编码走 Android MediaCodec（见 VideoTrimmer.kt），ffmpeg 只负责流复制兜底。
 #
 # 许可证：--disable-gpl --disable-nonfree，产物为 LGPL，可随闭源 App 分发。
-#
 # 用法（必须在 Git Bash 里跑，ffmpeg 的 configure 是 POSIX sh 脚本）：
-#   "D:/Dev-env/Git/usr/bin/bash.exe" android/tools/build-ffmpeg.sh
+#   "D:/Dev-env/Git/usr/bin/bash.exe" android/tools/build-ffmpeg.sh arm64-v8a
+#   "D:/Dev-env/Git/usr/bin/bash.exe" android/tools/build-ffmpeg.sh armeabi-v7a
 set -euo pipefail
 
-# 非登录模式下 bash 不会加载 /etc/profile，PATH 里可能没有 coreutils
-# （表现为 dirname: command not found），所以先自己补上。
 export PATH="/usr/bin:/bin:$PATH"
 
 NDK="/d/Dev-env/AndroidSDK/ndk-r30"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/windows-x86_64"
 API=26
-ABI=arm64-v8a
+
+ABI="${1:-arm64-v8a}"
+case "$ABI" in
+  arm64-v8a)
+    ARCH="aarch64"
+    CPU="armv8-a"
+    CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+    CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+    EXTRA_CFLAGS="-fPIE"
+    EXTRA_ARM=""
+    ;;
+  armeabi-v7a)
+    ARCH="arm"
+    CPU="armv7-a"
+    CC="$TOOLCHAIN/bin/armv7a-linux-androideabi${API}-clang"
+    CXX="$TOOLCHAIN/bin/armv7a-linux-androideabi${API}-clang++"
+    EXTRA_CFLAGS="-fPIE -march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+    EXTRA_ARM="--enable-neon"
+    ;;
+  *)
+    echo "不支持的 ABI：$ABI（只支持 arm64-v8a / armeabi-v7a）" >&2
+    exit 1
+    ;;
+esac
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_DIR="$(cd "$HERE/.." && pwd)"
 SRC="$ANDROID_DIR/.build-tmp/ffmpeg-9.0.2"
 OUT="$ANDROID_DIR/app/src/main/jniLibs/$ABI"
+BUILD_COPY="$ANDROID_DIR/.build-tmp/ffmpeg-9.0.2-$ABI"
 
 # NDK 的 make 不在 PATH 上，且必须是它 —— 系统里没有别的 make
 export PATH="$TOOLCHAIN/bin:$NDK/prebuilt/windows-x86_64/bin:$PATH"
@@ -37,32 +63,32 @@ export PATH="$TOOLCHAIN/bin:$NDK/prebuilt/windows-x86_64/bin:$PATH"
 # 千万不要设 MSYS_NO_PATHCONV=1 来「避免改写」—— 那会让原生 clang 收到
 # 未转换的 /d/... 路径，连测试程序都链接不出来（表现为 "C compiler test failed"）。
 
-CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
-CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
-
 for f in "$SRC/configure" "$CC"; do
   [ -e "$f" ] || { echo "缺少必需文件：$f" >&2; exit 1; }
 done
 
-# 刻意做「源码树内构建」，不用 out-of-tree：
-# out-of-tree 时生成的 Makefile 里会写 include /d/.../ffmpeg-9.0.2/Makefile，
-# 而 NDK 的 make.exe 是原生 Windows 程序 —— MSYS 的路径转换只作用于**进程参数**，
-# 读文件内容时不会转换，于是 make 把 /d/... 当成相对路径，直接报
-# "Makefile:1: /d/.../Makefile: No such file or directory" 而整个构建失败。
-# 源码树内构建时 configure 会把 source_path 置为 "."，产出的引用全是相对路径，
-# 原生 make 就能正常解析。
+# 每种 ABI 用独立的源码副本：ffmpeg 必须源码树内构建（见原说明），
+# 共用一份会被另一种 ABI 的 config.mak 污染。
+if [ "$ABI" != "arm64-v8a" ] && [ ! -d "$BUILD_COPY" ]; then
+  echo "==> 复制源码树给 $ABI"
+  cp -a "$SRC" "$BUILD_COPY"
+fi
+if [ "$ABI" != "arm64-v8a" ]; then
+  SRC="$BUILD_COPY"
+fi
+
 cd "$SRC"
 if [ -f ffbuild/config.mak ]; then
   echo "==> 清理上一次的构建产物"
   make distclean >/dev/null 2>&1 || rm -rf ffbuild/config.mak ffbuild/config.sh config.h config_components.h
 fi
 
-echo "==> configure"
+echo "==> configure ($ABI)"
 "./configure" \
   --prefix="$ANDROID_DIR/.build-tmp/ffmpeg-out-$ABI" \
   --target-os=android \
-  --arch=aarch64 \
-  --cpu=armv8-a \
+  --arch="$ARCH" \
+  --cpu="$CPU" \
   --enable-cross-compile \
   --cc="$CC" \
   --cxx="$CXX" \
@@ -81,7 +107,18 @@ echo "==> configure"
   --disable-debug \
   --enable-small \
   --enable-runtime-cpudetect \
-  --extra-cflags="-fPIE" \
+  $EXTRA_ARM \
+  --disable-everything \
+  --enable-ffmpeg \
+  --enable-protocol=file,pipe \
+  --enable-demuxer=mov,matroska,flv,mpegts,aac,mp3,ogg,wav,image2,mjpeg,gif,hls,image2pipe \
+  --enable-muxer=mp4,mov,ipod,matroska,gif,image2,image2pipe,adts,mjpeg,null \
+  --enable-decoder=h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mjpeg,png,webp,gif,aac,mp3,mp2,opus,vorbis,flac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le \
+  --enable-encoder=aac,mjpeg,png,gif \
+  --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,png,aac,aac_latm,mp3,opus,vorbis,flac \
+  --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata,vp9_superframe,mjpeg2jpeg \
+  --enable-filter=scale,format,fps,split,palettegen,paletteuse,aresample,aformat,anull,trim,atrim,setpts,asetpts,crop,pad,transpose,vflip,hflip \
+  --extra-cflags="$EXTRA_CFLAGS" \
   --extra-ldflags="-pie -Wl,-z,max-page-size=16384 -static-libstdc++"
 
 echo "==> make"
@@ -100,7 +137,7 @@ mkdir -p "$OUT"
 # 而 AGP 只把 jniLibs/*.so 解包到那里（见 app/build.gradle.kts 的 useLegacyPackaging）。
 cp ffmpeg "$OUT/libffmpeg.so"
 
-echo "==> done"
+echo "==> done ($ABI)"
 ls -l "$OUT/libffmpeg.so"
 "$TOOLCHAIN/bin/llvm-readelf" -h "$OUT/libffmpeg.so" | grep -E "Class|Machine|Type"
 "$TOOLCHAIN/bin/llvm-readelf" -l "$OUT/libffmpeg.so" | grep -E "LOAD" || true

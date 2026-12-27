@@ -88,15 +88,21 @@ def _fetch(api_url: str, timeout: int) -> dict:
                 "解析服务提示「请求过于频繁」，请等几分钟再试。"
             ) from exc
         if exc.code == 404:
-            raise XFallbackError("这条推文不存在、已被删除，或账号已设为私密。", fatal=True) from exc
+            # 不再当定论：FxTwitter 偶发把地区限制 / 登录可见 / 瞬时异常的推文
+            # 也回成 404 tombstone，用户实测重新复制解析又能出来。交回上层，
+            # 继续用 yt-dlp（带 Cookie 时往往能拿到）兜底；两条都失败再报错。
+            raise XFallbackError(
+                "第三方解析服务读不到这条推文（可能已删除、设为私密，"
+                "或受地区 / 登录限制）。"
+            ) from exc
         if 500 <= exc.code < 600:
             raise XFallbackError(
                 f"解析服务暂时故障（HTTP {exc.code}），请稍后重试。"
             ) from exc
         if exc.code in (401, 403):
+            # 同上：受保护账号在带 Cookie 的 yt-dlp 下可能仍可见，不做 fatal
             raise XFallbackError(
-                "这条推文无法访问（受保护账号、已设为私密或已删除）。",
-                fatal=True,
+                "第三方解析服务无权访问这条推文（可能受保护、私密或已删除）。"
             ) from exc
         raise XFallbackError(
             f"解析服务拒绝了这个请求（HTTP {exc.code}），可能已限制访问。"
@@ -260,18 +266,23 @@ def resolve(tweet_url: str, timeout: int = 20) -> dict:
 
     last_error = "备用解析服务全部失败。"
     for name, template in SERVICES:
-        try:
-            return _extract(_fetch(template.format(id=tid), timeout))
-        except XNoMediaError:
-            # 「这条推文本来就没有媒体」是结论、不是服务故障：换下一个服务也
-            # 是一样，且调用方需要原样看到这个类型，所以直接往外抛、不包装。
-            raise
-        except XFallbackError as exc:
-            # 已删除 / 私密 / 不存在属于定论：保留 fatal 标记直接抛给上层
-            if exc.fatal:
+        # 非 fatal 的失败（404 / 5xx / 网络抖动）重试一次：FxTwitter 偶尔会
+        # 对可访问的推文回瞬时 404，重试或回退 yt-dlp 都可能成功。
+        for attempt in range(2):
+            try:
+                return _extract(_fetch(template.format(id=tid), timeout))
+            except XNoMediaError:
+                # 「这条推文本就没有媒体」是结论、不是服务故障：换下一个服务也
+                # 是一样，且调用方需要原样看到这个类型，所以直接往外抛、不包装。
                 raise
-            last_error = f"{name}：{exc}"
-        except Exception as exc:  # noqa: BLE001
-            last_error = f"{name}：{type(exc).__name__}: {exc}"
+            except XFallbackError as exc:
+                # 已删除 / 私密 / 不存在属于定论：保留 fatal 标记直接抛给上层
+                if exc.fatal:
+                    raise
+                last_error = f"{name}：{exc}"
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{name}：{type(exc).__name__}: {exc}"
+            if attempt == 0:
+                continue
 
     raise XFallbackError(last_error)

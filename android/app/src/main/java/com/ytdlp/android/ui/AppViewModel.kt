@@ -13,11 +13,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ytdlp.android.BuildConfig
+import com.ytdlp.android.DownloadKeepAliveService
+import com.ytdlp.android.SecurityGuard
+import com.ytdlp.android.engine.CookieStore
 import com.ytdlp.android.engine.DeviceProfile
 import com.ytdlp.android.engine.DeviceProfileStore
 import com.ytdlp.android.engine.Download
@@ -93,7 +97,19 @@ sealed interface ParseUi {
      */
     data class Loading(val hint: String = "") : ParseUi
     data class Done(val video: Video) : ParseUi
-    data class Failed(val message: String) : ParseUi
+    /**
+     * 解析失败。
+     *
+     * @param cookiePlatform 与 Cookie 有关的失败会带上平台，界面据此显示「去更新 / 去导入 Cookie」
+     * @param cookieInvalid 已导入但登录态失效（cookie_invalid）
+     * @param cookieMissing 还没导入 / 文件丢失（cookie_missing）
+     */
+    data class Failed(
+        val message: String,
+        val cookiePlatform: CookieStore.Platform? = null,
+        val cookieInvalid: Boolean = false,
+        val cookieMissing: Boolean = false,
+    ) : ParseUi
 
     /**
      * 需要走浏览器模式（抖音、小红书）。
@@ -126,6 +142,8 @@ data class HistoryUi(
 data class SettingsUi(
     val loading: Boolean = true,
     val settings: Settings? = null,
+    /** 各平台 Cookie 的导入状态（分平台存储，见 CookieStore） */
+    val cookies: List<CookieStore.Status> = emptyList(),
     /** 一次性提示（如「目录已更新」），显示后由界面调 consumeNotice 清掉 */
     val notice: String? = null,
 )
@@ -133,7 +151,8 @@ data class SettingsUi(
 /**
  * 授权状态。
  *
- * 未激活时给 3 次免费解析；用完后 [dialog] 变 true，界面弹输入密钥的框。
+ * 未激活时每天给 3 次免费解析（跨天按本地日期重置，见 LicenseStore）；
+ * 当天用完后 [dialog] 变 true，界面弹输入密钥的框。
  * 已激活时 [trialLeft] 不再有意义，界面按 [activated] 显示。
  */
 data class LicenseUi(
@@ -247,6 +266,15 @@ data class LiveUi(
      * 不再复用同目录的同名原图，避免「拖了但保存没生效」。
      */
     val coverManual: Boolean = false,
+    /** 视频裁剪区间起点（毫秒）。v2.2.2 起支持裁剪，默认 0 = 不裁 */
+    val trimStartMs: Long = 0L,
+    /** 视频裁剪区间终点（毫秒）。0 表示未知 / 取全长 */
+    val trimEndMs: Long = 0L,
+    /**
+     * 视频槽里的视频是不是从「用户上传的实况图」里自动提取的。
+     * 为真时封面帧选择器也可用（默认用原图封面，拖过滑杆后改从视频抽帧）。
+     */
+    val videoFromLivePhoto: Boolean = false,
     val working: Boolean = false,
     val error: String = "",
     val notice: String? = null,
@@ -340,6 +368,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var trialCharged = false
 
+    /** 设备环境是否异常（Root / 注入 / 调试器 / 模拟器）。异常时关闭可被绕过的免费试用。 */
+    @Volatile
+    private var compromised = false
+
     // 注意：上面这些 StateFlow 必须声明在 init 块**之前**。
     // Kotlin 按代码顺序初始化属性，而 init 里会调用 refreshStoragePermission()，
     // 若把 _needStoragePermission 写在文件末尾，init 执行时它还是 null，
@@ -367,7 +399,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         // 先把 Python 起来，免得用户点「解析」时先白等 1 秒
-        viewModelScope.launch(Dispatchers.IO) { Engine.warmUp(ctx) }
+        viewModelScope.launch(Dispatchers.IO) {
+            compromised = runCatching { SecurityGuard.isCompromised(ctx) }.getOrDefault(false)
+            // 旧版单文件 cookies.txt 先按平台拆分迁移，再把映射推给引擎
+            runCatching { CookieStore.migrateLegacy(ctx) }
+            runCatching { Engine.warmUp(ctx) }
+            runCatching { Engine.setCookieFiles(ctx, CookieStore.engineMapJson(ctx)) }
+        }
         refreshHistory()
         refreshSettings()
         refreshStoragePermission()
@@ -479,6 +517,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 else -> when (val r = result.getOrThrow()) {
                     is Engine.ParseResult.Ok -> {
+                        // 解析成功说明该平台登录态至少目前可用，清掉之前「已失效」标记
+                        CookieStore.Platform.fromPlatformLabel(r.info.platform)?.let { p ->
+                            withContext(Dispatchers.IO) { CookieStore.clearInvalid(ctx, p) }
+                        }
                         // 解析成功才扣试用次数：失败不扣，避免用户白白损失一次
                         chargeTrialOnce()
                         // 解析成功会把记录写进历史库，这里顺手刷新，
@@ -495,13 +537,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             r.webviewKind.ifBlank { "douyin" },
                         )
                     } else {
-                        ParseUi.Failed(r.message)
+                        parseErrorUi(r)
                     }
                 }
             }
             _parse.value = next
             if (next is ParseUi.Done) maybeEnrichDouyinBgm(next.video)
         }
+    }
+
+    /**
+     * 解析失败时把引擎返回的结构化 Cookie 失效信息落盘并转成界面状态。
+     *
+     * - cookie_invalid：已导入但登录态失效 → 记失效时间/原因，设置页显示「已失效」，
+     *   解析失败卡片出现「去更新 Cookie」；
+     * - cookie_missing：还没导入 → 不记失效，只给「去导入 Cookie」入口。
+     */
+    private suspend fun parseErrorUi(r: Engine.ParseResult.Err): ParseUi.Failed {
+        val platform = CookieStore.Platform.fromKey(r.cookiePlatform)
+        if (platform != null && r.cookieInvalid) {
+            withContext(Dispatchers.IO) {
+                CookieStore.markInvalid(ctx, platform, "解析失败，Cookie 可能已过期")
+            }
+            refreshSettings()
+        }
+        return ParseUi.Failed(
+            message = r.message,
+            cookiePlatform = platform,
+            cookieInvalid = r.cookieInvalid,
+            cookieMissing = r.cookieMissing,
+        )
+    }
+
+    /** 打开设置页并聚焦某个平台的 Cookie 导入（解析失败卡片的「去更新 / 去导入 Cookie」）。 */
+    private val _openSettings = MutableStateFlow<CookieStore.Platform?>(null)
+    val openSettings: StateFlow<CookieStore.Platform?> = _openSettings.asStateFlow()
+
+    fun openCookieSettings(platform: CookieStore.Platform) {
+        _openSettings.value = platform
+        refreshSettings()
+    }
+
+    fun consumeOpenSettings() {
+        _openSettings.value = null
     }
 
     /**
@@ -639,8 +717,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _download.value = _download.value.copy(
                     type = "error", active = false, message = error
                 )
+            } else {
+                // 下载刚开始仍在应用前台，趁此时启动保活服务（Android 12+ 后台
+                // 不允许再拉起前台服务）；完成后轮询或服务自身会把它停掉。
+                syncDownloadService(true)
             }
         }
+    }
+
+    /** 是否已请求下载保活服务，避免轮询期间反复 start/stop。 */
+    private var downloadServiceOn = false
+
+    /**
+     * 同步下载保活前台服务（v2.2.2）。
+     *
+     * 解决切页签 / 退到后台后大文件下载被系统冻结、中断的问题；服务内部
+     * 自己轮询下载状态，完成/失败后会自动 stopSelf 并释放唤醒锁。
+     */
+    private fun syncDownloadService(active: Boolean) {
+        if (downloadServiceOn == active) return
+        val ok = runCatching {
+            val intent = Intent(ctx, DownloadKeepAliveService::class.java)
+            if (active) {
+                ContextCompat.startForegroundService(ctx, intent)
+            } else {
+                ctx.stopService(intent)
+            }
+        }.isSuccess
+        downloadServiceOn = if (ok) active else false
     }
 
     /**
@@ -660,6 +764,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { Engine.downloadState(ctx) }.getOrNull()
                 }
                 if (state != null) {
+                    // 跟随下载状态启停保活服务：有任务时前台保活，结束/失败即释放
+                    syncDownloadService(state.active)
                     // 用户点掉过的那条状态（或更早的）不再显示；常驻的 done 被
                     // 反复读回来也不该让提示条复活。
                     if (state.seq > dismissedSeq) {
@@ -1024,7 +1130,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val s = withContext(Dispatchers.IO) {
                 runCatching { Engine.settings(ctx) }.getOrNull()
             }
-            _settings.value = SettingsUi(loading = false, settings = s)
+            val cookies = withContext(Dispatchers.IO) {
+                runCatching { CookieStore.statusAll(ctx) }.getOrDefault(emptyList())
+            }
+            _settings.value = _settings.value.copy(loading = false, settings = s, cookies = cookies)
         }
     }
 
@@ -1045,19 +1154,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setCookiesFile(path: String) {
+    /**
+     * 导入 / 补充某个平台的 Cookie 文件（文本内容来自系统文件选择器）。
+     *
+     * 解析、平台校验、智能合并都在 CookieStore 里完成；成功后把最新的分平台
+     * 映射同步给引擎，界面提示直接给出「新增 / 替换 / 忽略过期」的明细。
+     */
+    fun importCookies(platform: CookieStore.Platform, text: String) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching { Engine.setCookiesFile(ctx, path) }
+            val (result, statuses) = withContext(Dispatchers.IO) {
+                val r = runCatching { CookieStore.importText(ctx, platform, text) }
+                    .getOrElse { CookieStore.ImportResult(false, "导入失败：${it.message ?: "未知错误"}") }
+                if (r.ok) {
+                    runCatching { Engine.setCookieFiles(ctx, CookieStore.engineMapJson(ctx)) }
+                }
+                r to runCatching { CookieStore.statusAll(ctx) }.getOrDefault(emptyList())
             }
-            val fresh = withContext(Dispatchers.IO) {
-                runCatching { Engine.settings(ctx) }.getOrNull()
+            _settings.value = _settings.value.copy(notice = result.message, cookies = statuses)
+        }
+    }
+
+    /** 清除某个平台（platform=null 清除全部）的 Cookie，并同步引擎映射。 */
+    fun clearCookies(platform: CookieStore.Platform?) {
+        viewModelScope.launch {
+            val (result, statuses) = withContext(Dispatchers.IO) {
+                val r = CookieStore.clear(ctx, platform)
+                runCatching { Engine.setCookieFiles(ctx, CookieStore.engineMapJson(ctx)) }
+                r to runCatching { CookieStore.statusAll(ctx) }.getOrDefault(emptyList())
             }
-            _settings.value = SettingsUi(
-                loading = false,
-                settings = fresh,
-                notice = if (path.isBlank()) "已清除 Cookie 文件" else "Cookie 文件已导入",
-            )
+            _settings.value = _settings.value.copy(notice = result.message, cookies = statuses)
         }
     }
 
@@ -1232,28 +1357,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val r = withContext(Dispatchers.IO) {
                 runCatching {
                     val picked = LivePhotoSynth.pick(ctx, uri, if (video) "video" else "image")
-                    val duration = if (video) LivePhotoSynth.videoDurationMs(picked.file) else 0L
+                    // 图片槽选到单文件实况图时，内嵌视频已经被抽出来，时长按它算
+                    val target = if (!video && picked.liveVideo != null) picked.liveVideo else picked.file
+                    val duration = if (video || picked.liveVideo != null) {
+                        LivePhotoSynth.videoDurationMs(target)
+                    } else 0L
                     picked to duration
                 }
             }
             _live.value = r.fold(
                 onSuccess = { (p, duration) ->
+                    val old = _live.value
                     if (video) {
-                        _live.value.copy(
+                        old.copy(
                             working = false,
                             videoPath = p.file.absolutePath,
                             videoLabel = p.label,
-                            videoRev = _live.value.videoRev + 1,
+                            videoRev = old.videoRev + 1,
                             videoDurationMs = duration,
+                            trimStartMs = 0L,
+                            trimEndMs = if (duration > 0) duration else 0L,
                             coverPositionMs = if (duration > 0) duration / 2 else -1L,
                             coverManual = false,
+                            videoFromLivePhoto = false,
                         )
                     } else {
-                        _live.value.copy(
+                        val live = p.liveVideo
+                        // 上传的实况图带内嵌视频：视频槽为空、或之前那段也是从实况图提取的 → 替换
+                        val replaceVideo = live != null && (old.videoPath.isBlank() || old.videoFromLivePhoto)
+                        val clearLiveFlag = live == null && old.videoFromLivePhoto
+                        old.copy(
                             working = false,
                             imagePath = p.file.absolutePath,
                             imageLabel = p.label,
-                            imageRev = _live.value.imageRev + 1,
+                            imageRev = old.imageRev + 1,
+                            videoPath = if (replaceVideo) live!!.absolutePath else old.videoPath,
+                            videoLabel = if (replaceVideo) {
+                                p.label.substringBeforeLast('.', p.label) + ".mp4"
+                            } else old.videoLabel,
+                            videoRev = if (replaceVideo) old.videoRev + 1 else old.videoRev,
+                            videoDurationMs = if (replaceVideo) duration else old.videoDurationMs,
+                            trimStartMs = if (replaceVideo) 0L else old.trimStartMs,
+                            trimEndMs = if (replaceVideo && duration > 0) duration else old.trimEndMs,
+                            coverPositionMs = if (replaceVideo) {
+                                if (duration > 0) duration / 2 else -1L
+                            } else old.coverPositionMs,
+                            coverManual = if (replaceVideo) false else old.coverManual,
+                            videoFromLivePhoto = when {
+                                replaceVideo -> true
+                                clearLiveFlag -> false
+                                else -> old.videoFromLivePhoto
+                            },
+                            notice = if (replaceVideo) {
+                                "已识别为实况图：已提取其中的视频，可裁剪并重新选择封面帧"
+                            } else old.notice,
                         )
                     }
                 },
@@ -1264,11 +1421,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 手动选择封面帧的时间点（毫秒），只在没有另选图片时生效。 */
+    /** 手动选择封面帧的时间点（毫秒），需落在当前裁剪区间内。 */
     fun setLiveCoverPosition(ms: Long) {
         val s = _live.value
-        val clamped = if (s.videoDurationMs > 0) ms.coerceIn(0L, s.videoDurationMs) else ms.coerceAtLeast(0L)
+        val lo = s.trimStartMs.coerceAtLeast(0L)
+        val hi = if (s.trimEndMs > lo + 100) s.trimEndMs else s.videoDurationMs
+        val clamped = if (hi > 0) ms.coerceIn(lo, hi) else ms.coerceAtLeast(0L)
         _live.value = s.copy(coverPositionMs = clamped, coverManual = true)
+    }
+
+    /**
+     * 设置视频裁剪区间（毫秒），v2.2.2 新增。
+     *
+     * 最短保留 200ms；封面位置若被裁出区间会自动夹回区间内。
+     */
+    fun setLiveTrim(startMs: Long, endMs: Long) {
+        val s = _live.value
+        val dur = s.videoDurationMs
+        if (dur <= 0) return
+        val minSpan = minOf(200L, dur)
+        var a = startMs.coerceIn(0L, dur)
+        var b = endMs.coerceIn(0L, dur)
+        if (b - a < minSpan) b = (a + minSpan).coerceAtMost(dur)
+        if (b - a < minSpan) a = (b - minSpan).coerceAtLeast(0L)
+        val cover = if (s.coverPositionMs < 0) s.coverPositionMs else s.coverPositionMs.coerceIn(a, b)
+        _live.value = s.copy(trimStartMs = a, trimEndMs = b, coverPositionMs = cover)
     }
 
     /** 当前机型按品牌自动采用的实况合成方式，供合成页「自动」项展示实际结果。 */
@@ -1425,101 +1602,136 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 比从视频抽帧清晰得多（抽帧会再经历一次有损视频 + JPEG 编码）。
                     // 但用户手动拖过滑杆后，就按滑杆位置抽帧，否则会出现「拖了没生效」。
                     val singleFile = mode == LiveSynthMode.D || mode == LiveSynthMode.E
-                    val sibling = if (s.imagePath.isBlank() && !s.coverManual) {
-                        findSiblingImage(vid, jpegOnly = singleFile)
-                    } else null
-                    val cover: File = if (s.imagePath.isNotBlank()) {
-                        val img = File(s.imagePath)
-                        if (!img.exists()) throw IllegalStateException("选中的图片不在了")
-                        val imgInfo = Md5Media.probe(img, Md5Media.IMAGE)
-                        val vidInfo = Md5Media.probe(vid, Md5Media.VIDEO)
-                        if (imgInfo.width > 0 && vidInfo.width > 0 &&
-                            !sameAspect(imgInfo.width, imgInfo.height, vidInfo.width, vidInfo.height)
-                        ) {
-                            throw IllegalStateException(
-                                "图片是 ${imgInfo.width}×${imgInfo.height}（宽高比 " +
-                                    "%.2f），视频是 ${vidInfo.width}×${vidInfo.height}（宽高比 %.2f），"
-                                        .format(
-                                            imgInfo.width.toDouble() / imgInfo.height,
-                                            vidInfo.width.toDouble() / vidInfo.height,
-                                        ) +
-                                    "两者画幅比例不同。实况图的封面必须和视频同画幅，否则相册播放时画面会跳变 —— " +
-                                    "分辨率不同没关系，比例一致就行。" +
-                                    "请换一张同比例的图，或者清空图片让系统从视频抽帧（可拖动选择封面）。"
-                            )
-                        }
-                        img
-                    } else if (sibling != null) {
-                        // 同目录同名的原图：直接复用，不再抽帧
-                        sibling
-                    } else {
-                        // 自动抽帧：取**时长中点**，不是首帧。
-                        // 首帧与视频第 0 帧像素级相同，相册播放时完全无缝衔接，
-                        // 观感就是「播了一段视频」；手机拍的实况图封面本来就落在视频
-                        // 中段，长按时会先看到静图、再跳回开头播放，才有「动起来」的过渡。
-                        val coverPath = File(LivePhotoSynth.workDir(ctx), "cover.jpg")
-                        val durMs = Md5Media.probe(vid, Md5Media.VIDEO).durationMs
-                        val posMs = if (s.coverPositionMs >= 0 && s.videoDurationMs > 0) {
-                            // 拖到最末尾时精确抽帧可能没有画面，留 50ms 余量
-                            s.coverPositionMs.coerceIn(0L, maxOf(0L, s.videoDurationMs - 50L))
-                        } else {
-                            durMs / 2
-                        }
-                        val res = Engine.extractCover(
-                            ctx, vid.absolutePath, coverPath.absolutePath, posMs / 1000.0,
-                        )
-                        if (!res.ok) throw IllegalStateException(
-                            "从视频抽取封面失败：${res.error.ifBlank { "未知原因" }}"
-                        )
-                        coverPath
-                    }
+                    // ---- 裁剪（v2.2.2）：选了区间就重新编码成一段新视频；整段不裁则用原文件 ----
+                    val fullDur = if (s.videoDurationMs > 0) s.videoDurationMs
+                        else runCatching { Md5Media.probe(vid, Md5Media.VIDEO).durationMs }.getOrDefault(0L)
+                    val trimStart = s.trimStartMs.coerceIn(0L, maxOf(0L, fullDur))
+                    val trimEnd = (if (s.trimEndMs > 0) s.trimEndMs else fullDur)
+                        .coerceIn(0L, maxOf(0L, fullDur))
+                    val needsTrim = fullDur > 300 && (trimStart > 50 || trimEnd < fullDur - 50) &&
+                        trimEnd > trimStart + 100
+                    var trimmedFile: File? = null
+                    try {
+                        val effVid: File = if (needsTrim) {
+                            val ff = File(ctx.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+                                .absolutePath
+                            val out = File(LivePhotoSynth.workDir(ctx), "trimmed.mp4")
+                            if (out.exists()) out.delete()
+                            VideoTrimmer.trim(vid, out, trimStart, trimEnd, ff)
+                                .also { trimmedFile = it }
+                        } else vid
+                        // 裁剪后的实际时长可能比 trimEnd - trimStart 略短（关键帧/重编码边界），
+                        // 用探测值兜底，避免封面定位落到最后一帧之后抽不到帧
+                        val trimmedDur = if (needsTrim) {
+                            (trimEnd - trimStart).let { planned ->
+                                Md5Media.probe(effVid, Md5Media.VIDEO).durationMs
+                                    .takeIf { it in 1..planned } ?: planned
+                            }
+                        } else fullDur
 
-                    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                    // 默认名取自「用户实际选的那个素材」的**原始显示名**：
-                    // 选了图就用图名，只选视频就用视频名。
-                    // 不能用磁盘上的 name —— 缓存副本按槽位固定命名（video.mp4 / cover.jpg），
-                    // 生成出来就全叫「video_实况_…」「cover_实况_…」，用户看不出是哪条素材。
-                    val base = s.namePrefix.trim().ifBlank {
-                        // 素材名拿不到可读内容（相册只给编号）时退回「实况」
-                        val src = if (s.imagePath.isNotBlank()) s.imageLabel else s.videoLabel
-                        LivePhotoSynth.defaultOutputBase(src)
-                    }
-                    val stem = "${base}_$stamp"
-                    if (singleFile) {
-                        val out = LivePhotoSynth.uniqueOut(dir, stem)
-                        if (mode == LiveSynthMode.E) {
-                            LivePhotoSynth.embedOppo(cover, vid, out)
+                        val sibling = if (s.imagePath.isBlank() && !s.coverManual) {
+                            findSiblingImage(vid, jpegOnly = singleFile)
+                        } else null
+                        // 上传实况图又裁了视频时，原图那帧封面可能已被裁出区间 → 改从裁剪后的
+                        // 视频抽帧，保证封面与可播放区间一致；不裁时仍优先用原图（更清晰）。
+                        val useImage = s.imagePath.isNotBlank() && !s.coverManual &&
+                            !(s.videoFromLivePhoto && needsTrim)
+                        val cover: File = if (useImage) {
+                            val img = File(s.imagePath)
+                            if (!img.exists()) throw IllegalStateException("选中的图片不在了")
+                            val imgInfo = Md5Media.probe(img, Md5Media.IMAGE)
+                            val vidInfo = Md5Media.probe(effVid, Md5Media.VIDEO)
+                            if (imgInfo.width > 0 && vidInfo.width > 0 &&
+                                !sameAspect(imgInfo.width, imgInfo.height, vidInfo.width, vidInfo.height)
+                            ) {
+                                throw IllegalStateException(
+                                    "图片是 ${imgInfo.width}×${imgInfo.height}（宽高比 " +
+                                        "%.2f），视频是 ${vidInfo.width}×${vidInfo.height}（宽高比 %.2f），"
+                                            .format(
+                                                imgInfo.width.toDouble() / imgInfo.height,
+                                                vidInfo.width.toDouble() / vidInfo.height,
+                                            ) +
+                                        "两者画幅比例不同。实况图的封面必须和视频同画幅，否则相册播放时画面会跳变 —— " +
+                                        "分辨率不同没关系，比例一致就行。" +
+                                        "请换一张同比例的图，或者清空图片让系统从视频抽帧（可拖动选择封面）。"
+                                )
+                            }
+                            img
+                        } else if (sibling != null) {
+                            // 同目录同名的原图：直接复用，不再抽帧
+                            sibling
                         } else {
-                            LivePhotoSynth.embed(cover, vid, out)
-                        }
-                        MediaScannerConnection.scanFile(
-                            ctx, arrayOf(out.absolutePath), null, null,
-                        )
-                        out
-                    } else {
-                        val files = LivePhotoSynth.pair(cover, vid, dir, stem)
-                        when (mode) {
-                            // A：只留同名图片 + mp4，不写任何厂商私有数据
-                            LiveSynthMode.A -> MediaScannerConnection.scanFile(
-                                ctx, files.map { it.absolutePath }.toTypedArray(), null, null,
+                            // 自动抽帧：取**时长中点**，不是首帧。
+                            // 首帧与视频第 0 帧像素级相同，相册播放时完全无缝衔接，
+                            // 观感就是「播了一段视频」；手机拍的实况图封面本来就落在视频
+                            // 中段，长按时会先看到静图、再跳回开头播放，才有「动起来」的过渡。
+                            val coverPath = File(LivePhotoSynth.workDir(ctx), "cover.jpg")
+                            val posMs = if (s.coverPositionMs >= 0 && fullDur > 0) {
+                                // 封面选的是原视频时间轴上的点：换算到裁剪后的区间内，
+                                // 到最末尾时留 50ms 余量，精确抽帧才一定抽得到画面
+                                (s.coverPositionMs - trimStart)
+                                    .coerceIn(0L, maxOf(0L, trimmedDur - 50L))
+                            } else {
+                                trimmedDur / 2
+                            }
+                            val res = Engine.extractCover(
+                                ctx, effVid.absolutePath, coverPath.absolutePath, posMs / 1000.0,
                             )
-                            // B / C：三步顺序不能换：写文件尾私有段（仅 C，id 在这里定）
-                            // → 扫描入库 → 写媒体库字段。只登记本次这一对，不扫全目录。
-                            LiveSynthMode.B, LiveSynthMode.C -> {
-                                val id = nextLivePhotoId()
-                                if (mode == LiveSynthMode.C) LivePhotoSynth.appendVivoTail(files[0], id)
-                                val left = AtomicInteger(files.size)
-                                MediaScannerConnection.scanFile(
-                                    ctx, files.map { it.absolutePath }.toTypedArray(), null,
-                                ) { _, _ ->
-                                    if (left.decrementAndGet() == 0) {
-                                        stampLivePhotoPair(files[0], files[1], id)
+                            if (!res.ok) throw IllegalStateException(
+                                "从视频抽取封面失败：${res.error.ifBlank { "未知原因" }}"
+                            )
+                            coverPath
+                        }
+
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        // 默认名取自「用户实际选的那个素材」的**原始显示名**：
+                        // 选了图就用图名，只选视频就用视频名。
+                        // 不能用磁盘上的 name —— 缓存副本按槽位固定命名（video.mp4 / cover.jpg），
+                        // 生成出来就全叫「video_实况_…」「cover_实况_…」，用户看不出是哪条素材。
+                        val base = s.namePrefix.trim().ifBlank {
+                            // 素材名拿不到可读内容（相册只给编号）时退回「实况」
+                            val src = if (s.imagePath.isNotBlank()) s.imageLabel else s.videoLabel
+                            LivePhotoSynth.defaultOutputBase(src)
+                        }
+                        val stem = "${base}_$stamp"
+                        if (singleFile) {
+                            val out = LivePhotoSynth.uniqueOut(dir, stem)
+                            if (mode == LiveSynthMode.E) {
+                                LivePhotoSynth.embedOppo(cover, effVid, out)
+                            } else {
+                                LivePhotoSynth.embed(cover, effVid, out)
+                            }
+                            MediaScannerConnection.scanFile(
+                                ctx, arrayOf(out.absolutePath), null, null,
+                            )
+                            out
+                        } else {
+                            val files = LivePhotoSynth.pair(cover, effVid, dir, stem)
+                            when (mode) {
+                                // A：只留同名图片 + mp4，不写任何厂商私有数据
+                                LiveSynthMode.A -> MediaScannerConnection.scanFile(
+                                    ctx, files.map { it.absolutePath }.toTypedArray(), null, null,
+                                )
+                                // B / C：三步顺序不能换：写文件尾私有段（仅 C，id 在这里定）
+                                // → 扫描入库 → 写媒体库字段。只登记本次这一对，不扫全目录。
+                                LiveSynthMode.B, LiveSynthMode.C -> {
+                                    val id = nextLivePhotoId()
+                                    if (mode == LiveSynthMode.C) LivePhotoSynth.appendVivoTail(files[0], id)
+                                    val left = AtomicInteger(files.size)
+                                    MediaScannerConnection.scanFile(
+                                        ctx, files.map { it.absolutePath }.toTypedArray(), null,
+                                    ) { _, _ ->
+                                        if (left.decrementAndGet() == 0) {
+                                            stampLivePhotoPair(files[0], files[1], id)
+                                        }
                                     }
                                 }
+                                LiveSynthMode.AUTO, LiveSynthMode.D, LiveSynthMode.E -> {}
                             }
-                            LiveSynthMode.AUTO, LiveSynthMode.D, LiveSynthMode.E -> {}
+                            files.first()
                         }
-                        files.first()
+                    } finally {
+                        trimmedFile?.let { runCatching { it.delete() } }
                     }
                 }
             }
@@ -1550,7 +1762,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val fresh = withContext(Dispatchers.IO) {
                 runCatching { Engine.setRewriteMd5(ctx, enabled) }.getOrNull()
             }
-            _settings.value = SettingsUi(loading = false, settings = fresh)
+            _settings.value = _settings.value.copy(loading = false, settings = fresh)
         }
     }
 
@@ -1561,7 +1773,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching { Engine.setGalleryAuthorFolder(ctx, enabled) }.getOrNull()
             }
             if (fresh != null) {
-                _settings.value = SettingsUi(loading = false, settings = fresh)
+                _settings.value = _settings.value.copy(loading = false, settings = fresh)
             }
         }
     }
@@ -1577,6 +1789,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _download.value = _download.value.copy(
                     type = "error", active = false, message = error
                 )
+            } else {
+                syncDownloadService(true)
             }
         }
     }
@@ -1593,44 +1807,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *     （同一台设备重激活本来就合法，能救回「只是 token 过期」的人），
      *     重激活也失败才清掉凭证并弹框。
      */
+    @Volatile
+    private var licenseVerifying = false
+
     private fun verifyLicenseInBackground() {
         val key = licenseStore.key
         val token = licenseStore.token
         if (key.isBlank() || token.isBlank()) return
+        if (licenseVerifying) return
+        licenseVerifying = true
 
         viewModelScope.launch {
-            val checked = withContext(Dispatchers.IO) {
-                runCatching { LicenseApi.verify(key, DeviceId.get(ctx), token) }
-            }
+            try {
+                val checked = withContext(Dispatchers.IO) {
+                    runCatching { LicenseApi.verify(key, DeviceId.get(ctx), token) }
+                }
 
-            checked.onSuccess { res ->
-                licenseStore.save(key, res.token.ifBlank { token }, res.exp)
-                refreshLicense()
-            }
+                checked.onSuccess { res ->
+                    applyActivated(res.key, res.token.ifBlank { token }, res.exp)
+                }
 
-            val fatal = (checked.exceptionOrNull() as? LicenseApi.LicenseException)?.fatal == true
-            if (!fatal) return@launch
+                val fatal = (checked.exceptionOrNull() as? LicenseApi.LicenseException)?.fatal == true
+                if (!fatal) return@launch
 
-            val retry = withContext(Dispatchers.IO) {
-                runCatching { LicenseApi.activate(key, DeviceId.get(ctx)) }
+                val retry = withContext(Dispatchers.IO) {
+                    runCatching { LicenseApi.activate(key, DeviceId.get(ctx)) }
+                }
+                retry.fold(
+                    onSuccess = { res ->
+                        applyActivated(res.key, res.token, res.exp)
+                    },
+                    onFailure = { e ->
+                        licenseStore.clearToken()
+                        _license.value = _license.value.copy(
+                            activated = false,
+                            trialLeft = licenseStore.trialLeft,
+                            savedKey = licenseStore.key,
+                            error = e.message ?: "授权已失效，请重新输入密钥",
+                            dialog = true,
+                        )
+                    },
+                )
+            } finally {
+                licenseVerifying = false
             }
-            retry.fold(
-                onSuccess = { res ->
-                    licenseStore.save(res.key, res.token, res.exp)
-                    refreshLicense()
-                },
-                onFailure = { e ->
-                    licenseStore.clearToken()
-                    _license.value = _license.value.copy(
-                        activated = false,
-                        trialLeft = licenseStore.trialLeft,
-                        savedKey = licenseStore.key,
-                        error = e.message ?: "授权已失效，请重新输入密钥",
-                        dialog = true,
-                    )
-                },
-            )
         }
+    }
+
+    /** 服务端校验 / 激活成功后落盘并刷新界面状态（本地验签通过才关掉门禁弹窗）。 */
+    private fun applyActivated(key: String, token: String, exp: Long) {
+        licenseStore.save(key, token, exp)
+        val ok = licenseStore.activated
+        _license.value = _license.value.copy(
+            activated = ok,
+            trialLeft = licenseStore.trialLeft,
+            savedKey = licenseStore.key,
+            dialog = if (ok) false else _license.value.dialog,
+            error = if (ok) "" else "授权凭证未能通过本地校验，请确认授权服务已更新后重试。",
+        )
     }
 
     fun refreshLicense() {
@@ -1671,12 +1905,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _license.value = result.fold(
                 onSuccess = { res ->
                     licenseStore.save(res.key, res.token, res.exp)
-                    LicenseUi(
-                        activated = true,
-                        trialLeft = licenseStore.trialLeft,
-                        savedKey = res.key,
-                        notice = "激活成功，已解除次数限制",
-                    )
+                    if (licenseStore.activated) {
+                        LicenseUi(
+                            activated = true,
+                            trialLeft = licenseStore.trialLeft,
+                            savedKey = res.key,
+                            notice = "激活成功，已解除次数限制",
+                        )
+                    } else {
+                        _license.value.copy(
+                            working = false,
+                            activated = false,
+                            savedKey = licenseStore.key,
+                            error = "授权服务返回的凭证未能通过本地校验，请确认授权服务已更新后重试。",
+                        )
+                    }
                 },
                 onFailure = { e ->
                     _license.value.copy(working = false, error = e.message ?: "激活失败")
@@ -1687,19 +1930,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 开发/测试用：清掉授权与试用计数，回到「刚装好」的状态。 */
     fun resetLicenseForTest() {
+        // 异常环境里禁用这个测试入口，避免被用来反复重置额度
+        if (compromised) return
         licenseStore.clearAll()
         trialCharged = false
         _license.value = LicenseUi(
             activated = false,
             trialLeft = LicenseStore.TRIAL_TOTAL,
-            notice = "已清除授权与试用次数（测试）",
+            notice = "已清除授权与今日试用次数（测试）",
         )
     }
 
     /** 解析前的门禁。返回 false 时对话框已经弹好，调用方直接退出即可。 */
     private fun licenseGate(): Boolean {
+        // 硬拦截（签名不符 / 注入框架 / 调试器）：每次解析前复查
+        val hard = SecurityGuard.hardBlockReason(ctx, refresh = true)
+        if (hard.isNotEmpty()) {
+            _license.value = _license.value.copy(dialog = true, error = hard)
+            return false
+        }
         refreshLicense()
         if (licenseStore.activated) return true
+        // 本地有凭证但没通过验签（旧版 HMAC / 已过期 / 被篡改）：自动联网换发 / 重新校验
+        if (licenseStore.hasCredential) {
+            verifyLicenseInBackground()
+            val msg = if (!licenseStore.tokenIsV2) {
+                "授权凭证需要联网升级校验，正在联网更新，请稍后重试；若仍失败请重新输入密钥。"
+            } else {
+                "授权凭证无效或已过期，正在联网校验，请稍后重试；若仍失败请重新输入密钥。"
+            }
+            _license.value = _license.value.copy(dialog = true, error = msg)
+            return false
+        }
+        // 防渗透：Root / 模拟器环境不提供可绕过的免费试用，要求走服务端激活
+        if (compromised) {
+            _license.value = _license.value.copy(
+                dialog = true,
+                error = "检测到设备环境异常（Root / 模拟器 / 注入 / 调试器），" +
+                    "未激活的免费试用在此环境不可用，请输入密钥激活。",
+            )
+            return false
+        }
         if (licenseStore.trialLeft > 0) return true
         _license.value = _license.value.copy(dialog = true, error = "")
         return false
@@ -1709,7 +1980,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun chargeTrialOnce() {
         if (trialCharged) return
         trialCharged = true
+        if (SecurityGuard.hardBlockReason(ctx, refresh = true).isNotEmpty()) return
         if (licenseStore.activated) return
+        if (compromised) return
         licenseStore.addTrial()
         refreshLicense()
     }

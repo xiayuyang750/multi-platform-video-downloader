@@ -12,3 +12,13 @@
 
 # Chaquopy 自身用到的注解在运行时不可见，缺了只会产生 R8 警告
 -dontwarn org.jetbrains.annotations.NotNull
+
+# v2.2.2 防逆向：
+# 1) release 构建剥离 v/d/i 日志（保留 w/e），避免 logcat 泄露内部 URL、解析状态
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}
+# 2) 隐去源文件名，减少栈信息里的代码线索
+-renamesourcefileattribute SourceFile

@@ -42,6 +42,10 @@ server/.dev-data.json
 
 # 授权配置备忘：含 LICENSE_SECRET 与 ADMIN_TOKEN，绝不能进版本控制
 docs/授权服务-配置备忘.docx
+# 授权服务签发 v2 token 的 ECDSA 私钥，绝不能进版本控制
+server/license_private_key.pem
+# 含真实凭证的 Worker 直贴版（v2.2.2 起），绝不能进版本控制
+server/worker-含凭证*
 
 # 本机测试用的链接清单与登录凭据（test-cookie.md 里是 Netscape 格式的会话 Cookie）。
 # 这两个文件都躺在仓库目录里，本地方便，但绝不能进公开仓库 —— 漏一条就是凭据泄漏。
@@ -64,3 +68,10 @@ docs/小程序端-全量解析-开发计划.md
 .screenshots/
 
 docs/README-原版备份-v1.0.9.md
+
+# v2.2.2 内部开发文档、真机诊断原始报告与调研草稿：不进公开仓库
+docs/水印工坊-v2.2.2-开发文档.md
+docs/水印工坊-v2.2.2-作者主页全量解析路线研究.md
+docs/水印工坊-v2.2.2-相册图片本地去水印路线研究.md
+docs/oppo reno 11*.md
+docs/实况测试报告-*.txt

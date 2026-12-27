@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -84,6 +85,9 @@ fun PlayerBox(
     // 于是用户看到「黑屏一闪」。正确做法是让封面一直垫在下面，
     // 等首帧真正出来再把播放器淡入 —— 观感上就是「封面停留片刻后开始播放」。
     var firstFrameReady by remember(video.id, source) { mutableStateOf(false) }
+    // 播放器报错要显示出来：以前只等在 onRenderedFirstFrame 淡入，出错时播放器 alpha 一直是 0，
+    // 界面只剩下静止封面（播放按钮也因 started=true 收起来了），看起来就是「点了没反应」。
+    var playError by remember(video.id, source) { mutableStateOf("") }
 
     // 视频实际宽高比。竖屏（抖音很常见）不能按 16:9 硬塞进横条里 ——
     // 那样画面会被压得很小。播放器出画面之前拿不到尺寸，所以先用 16:9 占位，
@@ -166,10 +170,29 @@ fun PlayerBox(
                     onFirstFrame = { firstFrameReady = true },
                     onVideoAspect = { aspect = it },
                     onTracksResolved = { noVideoTrack -> audioOnlyDetected = noVideoTrack },
+                    onError = { playError = it },
                     modifier = Modifier
                         .fillMaxSize()
                         .alpha(playerAlpha),
                 )
+            }
+
+            if (playError.isNotBlank() && playing) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.material3.Text(
+                        "预览播放失败：$playError",
+                        color = Color.White,
+                        fontSize = Font.hint,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
     }
@@ -192,8 +215,16 @@ private fun CoverLayer(
 ) {
     Box(modifier, contentAlignment = Alignment.Center) {
         if (video.thumbnail.isNotBlank()) {
+            // 封面图同样按平台带 Referer：TikTok / 抖音的图片 CDN 会校验它，
+            // 不带时封面白屏，和视频预览失败的表现叠在一起更难判断。
+            val req = ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
+                .data(video.thumbnail)
+                .apply {
+                    platformReferer(video.platform)?.let { addHeader("Referer", it) }
+                }
+                .build()
             AsyncImage(
-                model = video.thumbnail,
+                model = req,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -269,6 +300,7 @@ private fun ExoPlayerView(
     modifier: Modifier = Modifier,
     audioOnly: Boolean = false,
     onTracksResolved: (noVideoTrack: Boolean) -> Unit = {},
+    onError: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     // remember 块只执行一次，直接引用 onFirstFrame 会捕获首次组合时的 lambda；
@@ -276,6 +308,7 @@ private fun ExoPlayerView(
     val firstFrameCallback by rememberUpdatedState(onFirstFrame)
     val aspectCallback by rememberUpdatedState(onVideoAspect)
     val tracksCallback by rememberUpdatedState(onTracksResolved)
+    val errorCallback by rememberUpdatedState(onError)
 
     val player = remember(source) {
         ExoPlayer.Builder(context).build().apply {
@@ -335,6 +368,17 @@ private fun ExoPlayerView(
                         g.type == androidx.media3.common.C.TRACK_TYPE_VIDEO && g.isSupported
                     }
                     tracksCallback(!hasVideo)
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    val cause = error.cause
+                    val detail = cause?.message ?: error.message ?: ""
+                    val cls = cause?.javaClass?.simpleName ?: ""
+                    errorCallback(
+                        listOf(error.errorCodeName, cls, detail)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                    )
                 }
             })
             playWhenReady = true
@@ -573,11 +617,7 @@ fun GalleryBox(
                         // 微博同理（`*.sinaimg.cn` 判盗链）：带抖音 Referer 会白屏，
                         // 必须带微博自己的 —— 下载侧也按同一规则加了头。
                         val imageReq = ImageRequest.Builder(context).data(item.url).crossfade(true)
-                        val referer = when (video.platform) {
-                            "抖音" -> "https://www.douyin.com/"
-                            "微博" -> "https://weibo.com/"
-                            else -> null
-                        }
+                        val referer = platformReferer(video.platform)
                         if (referer != null) imageReq.addHeader("Referer", referer)
                         AsyncImage(
                             model = imageReq.build(),
@@ -760,6 +800,30 @@ private const val MPVIDEO_UA =
         "(KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.49 NetType/WIFI Language/zh_CN"
 
 /**
+ * 与 Python 引擎 `_BROWSER_UA` 保持同一个桌面 Chrome UA。
+ *
+ * TikTok 的播放 CDN 会同时校验 Referer 与 UA：ExoPlayer 默认 UA（ExoPlayerLib/…）
+ * 会被直接 403，表现就是解析成功、预览却一直黑屏/停在封面，而同一地址交给
+ * yt-dlp 或浏览器能正常播放。下载链路（ytdlp_engine）用的是同一个 UA + Referer，
+ * 两端保持一致，避免「预览能播下载 403」或反过来。
+ */
+private const val BROWSER_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/** 按平台给图片 CDN 的 Referer（TikTok / 抖音 / 微博 的图片都会校验）。 */
+private fun platformReferer(platform: String): String? = when (platform) {
+    "抖音" -> "https://www.douyin.com/"
+    "微博" -> "https://weibo.com/"
+    "TikTok" -> "https://www.tiktok.com/"
+    else -> null
+}
+
+/** TikTok 的播放 / 图片 CDN 域名特征（v16-webapp.tiktokcdn.com、tiktokv.com 等）。 */
+private fun isTikTokCdn(url: String): Boolean =
+    url.contains("tiktokcdn") || url.contains("tiktokv.com") || url.contains("tiktok.com")
+
+/**
  * 按 CDN 域名配 HTTP 数据源；不需要特殊请求头的返回 null（照常 setMediaItem）。
  *
  * `mpvideo.qpic.cn`（公众号文章里的视频）同时校验 Referer 和 UA：
@@ -768,6 +832,10 @@ private const val MPVIDEO_UA =
  *
  * `bcvideo.qpic.cn` 是公众号图文里「实况图」的动效视频，校验更严：只带
  * Referer 或只带浏览器 UA 都是 403，微信 UA + Referer 才 200（实测）。
+ *
+ * TikTok 的 CDN 同 mpvideo 一样卡 UA + Referer：解析链路拿到直链后，预览用
+ * ExoPlayer 默认 UA 请求会被拒（v2.2.2 修复）。这里统一用桌面 Chrome UA +
+ * `https://www.tiktok.com/` Referer，与下载链路一致。
  */
 private fun dataSourceFactory(url: String): DefaultHttpDataSource.Factory? = when {
     url.contains("douyinvod.com") ->
@@ -777,5 +845,9 @@ private fun dataSourceFactory(url: String): DefaultHttpDataSource.Factory? = whe
         DefaultHttpDataSource.Factory()
             .setUserAgent(MPVIDEO_UA)
             .setDefaultRequestProperties(mapOf("Referer" to "https://mp.weixin.qq.com/"))
+    isTikTokCdn(url) ->
+        DefaultHttpDataSource.Factory()
+            .setUserAgent(BROWSER_UA)
+            .setDefaultRequestProperties(mapOf("Referer" to "https://www.tiktok.com/"))
     else -> null
 }

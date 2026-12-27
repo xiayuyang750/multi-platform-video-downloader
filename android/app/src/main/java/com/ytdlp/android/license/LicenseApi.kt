@@ -85,6 +85,10 @@ object LicenseApi {
                 "授权服务器还没有配置。这是开发者需要先完成的一步，不是你的问题。"
             )
         }
+        // 防渗透：授权凭证只走 HTTPS，明文 HTTP 直接拒绝（防止中间人伪造激活响应）
+        if (!base.startsWith("https://", ignoreCase = true)) {
+            throw LicenseException("授权服务地址必须是 HTTPS，已拒绝连接。")
+        }
 
         val conn = (URL(base + path).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"

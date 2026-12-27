@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,8 +20,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -33,14 +36,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ytdlp.android.BuildConfig
 import com.ytdlp.android.FeedbackActivity
 import com.ytdlp.android.LiveDiagActivity
+import com.ytdlp.android.engine.CookieStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /** 设置页：外观 / Cookie / 反馈 / 诊断 / 授权 / 更新 / 使用说明 / 关于。 */
 @Composable
-fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
+fun SettingsScreen(
+    vm: AppViewModel,
+    modifier: Modifier = Modifier,
+    focusCookie: CookieStore.Platform? = null,
+    onFocusHandled: () -> Unit = {},
+) {
     val state by vm.settings.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
@@ -50,29 +58,43 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val requestStorage = rememberStorageAccessRequest { vm.refreshStoragePermission() }
 
-    // Cookie 用系统文件选择器挑，但**不**把 SAF 的 URI 交给引擎 ——
-    // yt-dlp 走的是普通文件 API，读不了 content:// 这种 URI。
-    // 所以选完立刻把内容拷进应用私有目录，再把这个真实路径交给引擎。
+    // Cookie 用系统文件选择器挑，按平台分槽位存进应用私有目录（CookieStore）。
+    // 选中后读取文本交给 vm.importCookies：格式校验 → 平台校验 → 智能合并 → 同步引擎。
+    var cookieTarget by remember { mutableStateOf(CookieStore.Platform.TIKTOK) }
     val pickCookie = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val copied = withContext(Dispatchers.IO) {
+            val text = withContext(Dispatchers.IO) {
                 runCatching {
-                    val dest = File(context.filesDir, "cookies.txt")
                     context.contentResolver.openInputStream(uri)?.use { input ->
-                        dest.outputStream().use { output -> input.copyTo(output) }
-                    }
-                    dest.absolutePath
-                }.getOrNull()
+                        input.bufferedReader(Charsets.UTF_8).use { reader ->
+                            // 最多读 5 MB（与 CookieStore 上限一致），防止误选大文件撑爆内存
+                            val sb = StringBuilder()
+                            val buf = CharArray(8192)
+                            var total = 0
+                            while (total < 5 * 1024 * 1024) {
+                                val n = reader.read(buf)
+                                if (n <= 0) break
+                                sb.append(buf, 0, n)
+                                total += n
+                            }
+                            sb.toString()
+                        }
+                    }.orEmpty()
+                }.getOrDefault("")
             }
-            if (copied == null) {
-                vm.setCookiesFile("") // 读失败就保持原样，提示会由空路径触发
-            } else {
-                vm.setCookiesFile(copied)
-            }
+            vm.importCookies(cookieTarget, text)
         }
+    }
+
+    // 从解析失败卡片点「去更新 / 去导入 Cookie」进来：直接为对应平台拉起文件选择器
+    LaunchedEffect(focusCookie) {
+        val p = focusCookie ?: return@LaunchedEffect
+        cookieTarget = p
+        onFocusHandled()
+        pickCookie.launch(arrayOf("text/plain", "*/*"))
     }
 
     // 一次性提示显示完就清掉，避免转屏后又弹一次
@@ -149,37 +171,99 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
 
         // 「图集按作者分文件夹」已移到解析页的下载区，下载前即可看到状态并切换。
 
-        // ---- Cookie ----
+        // ---- Cookie（分平台）----
+        // 每个平台一个槽位：导入时校验格式与域名归属，再次导入按「域名+名称」智能
+        // 合并替换（新过期时间覆盖旧值、其余保留），不会因为重导 TikTok 把 Instagram 盖掉。
         Card {
-            FieldLabel("Cookie 文件")
-            Spacer12()
-            Text(
-                if (s.cookiesPresent) "已导入：${s.cookiesFile}" else "未导入",
-                fontSize = Font.meta,
-                color = if (s.cookiesPresent) tone.text else tone.textMuted,
-            )
+            FieldLabel("Cookie（分平台）")
             Spacer12()
             Hint(
-                "Instagram、TikTok 需要导入才能正常解析。\n" +
-                    "YouTube 一般不用导入，遇到机器人验证时才会尝试使用（带 Cookie 可能降低画质）。\n" +
-                    "导出方法：用浏览器扩展导出 Netscape 格式的 cookies.txt，" +
-                    "导出前确保已登录。"
+                "用浏览器扩展导出 Netscape 格式的 cookies.txt（导出前确保已登录对应平台）。\n" +
+                    "再次导入会智能合并：同名 Cookie 以过期时间更新的一份为准，其余保留；" +
+                    "文件里不属于该平台的 Cookie 会被忽略。\n" +
+                    "解析失败判定登录态失效后会标记「已失效」，重新导入对应平台即可清除。"
             )
             Spacer12()
-            Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
-                GhostButton(
-                    text = if (s.cookiesPresent) "重新导入" else "导入 Cookie",
-                    onClick = { pickCookie.launch(arrayOf("text/plain", "*/*")) },
-                    modifier = Modifier.weight(1f),
-                )
-                if (s.cookiesPresent) {
-                    GhostButton(
-                        text = "清除",
-                        onClick = { vm.setCookiesFile("") },
-                        danger = true,
-                        modifier = Modifier.weight(1f),
-                    )
+            CookieStore.Platform.entries.forEach { p ->
+                val st = state.cookies.firstOrNull { it.platform == p }
+                val needReimport = st?.invalid == true ||
+                    (st?.present != true && (st?.expired ?: 0) > 0)
+                val statusText = if (st == null) {
+                    "未导入"
+                } else when {
+                    !st.present && st.expired == 0 -> "未导入"
+                    !st.present && st.expired > 0 ->
+                        "已过期（${st.expired} 条全部过期），请重新导入"
+                    st.invalid ->
+                        "Cookie 已失效，请重新导入 · 已导入 ${st.count} 条" +
+                            if (st.expired > 0) " · 已过期 ${st.expired} 条" else ""
+                    st.sessionOnly ->
+                        "已导入 ${st.count} 条 · 仅含会话 Cookie，可能已过期" +
+                            if (st.expired > 0) " · 已过期 ${st.expired} 条" else ""
+                    else ->
+                        "已导入 ${st.count} 条" +
+                            if (st.expired > 0) " · 已过期 ${st.expired} 条" else ""
                 }
+                val statusColor = when {
+                    st == null || (!st.present && st.expired == 0) -> tone.textMuted
+                    needReimport || (st != null && st.sessionOnly) -> tone.danger
+                    else -> tone.accent
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Dim.gapSm),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            p.label,
+                            fontSize = Font.meta,
+                            fontWeight = FontWeight.Medium,
+                            color = tone.text,
+                        )
+                        Text(
+                            statusText,
+                            fontSize = Font.hint,
+                            color = statusColor,
+                        )
+                    }
+                    TonalButton(
+                        text = when {
+                            needReimport -> "重新导入"
+                            st?.present == true -> "补充"
+                            else -> "导入"
+                        },
+                        onClick = {
+                            cookieTarget = p
+                            pickCookie.launch(arrayOf("text/plain", "*/*"))
+                        },
+                    )
+                    if (st?.hasFile == true) {
+                        Text(
+                            "清除",
+                            fontSize = Font.hint,
+                            color = tone.danger,
+                            modifier = Modifier
+                                .clickable { vm.clearCookies(p) }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+            Spacer12()
+            Hint(
+                "Instagram、TikTok 需要导入才能正常解析；\n" +
+                    "YouTube 一般不用导入，遇到机器人验证时才会尝试使用（带 Cookie 可能降低画质）；\n" +
+                    "X（推特）默认走备用链路，导入后优先走官方接口。"
+            )
+            if (state.cookies.any { it.hasFile }) {
+                Spacer12()
+                GhostButton(
+                    text = "清除全部平台的 Cookie",
+                    onClick = { vm.clearCookies(null) },
+                    danger = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
@@ -229,7 +313,7 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             Spacer12()
             Text(
                 if (license.activated) "已激活 · 无次数限制"
-                else "未激活 · 剩余免费解析 ${license.trialLeft} 次",
+                else "未激活 · 今日剩余免费解析 ${license.trialLeft} 次",
                 fontSize = Font.body,
                 fontWeight = FontWeight.SemiBold,
                 color = if (license.activated) tone.accent else tone.text,

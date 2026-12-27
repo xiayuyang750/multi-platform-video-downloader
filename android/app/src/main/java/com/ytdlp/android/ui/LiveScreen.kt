@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -36,6 +37,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -113,7 +115,12 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     var devOpen by rememberSaveable { mutableStateOf(false) }
     // 封面帧默认折叠成一行摘要，避免把「合成并保存 / 查看合成结果」挤出第一屏
     var coverOpen by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(state.videoRev) { coverOpen = false }
+    // 裁剪同样折叠成摘要行（v2.2.2）：不裁剪的用户完全不占首屏高度
+    var trimOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.videoRev) {
+        coverOpen = false
+        trimOpen = false
+    }
 
     Column(
         modifier
@@ -158,16 +165,87 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
             ) {
                 pickVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
             }
+            if (state.videoFromLivePhoto) {
+                Text(
+                    "已从所选实况图中提取内嵌视频，可直接裁剪并重新选择封面帧",
+                    fontSize = Font.hint,
+                    color = tone.accent,
+                    modifier = Modifier.padding(top = Dim.gapSm),
+                )
+            }
         }
 
-        // 没另选图片时，封面从视频抽帧：默认折叠成一行「当前时间 + 展开」，
-        // 点开才显示预览与滑杆，保证主按钮和查看按钮留在第一屏。
-        if (state.videoPath.isNotBlank() && state.imagePath.isBlank() && state.videoDurationMs > 0) {
+        // ---- 裁剪视频（v2.2.2）----
+        // 折叠成一行摘要：不裁剪就不占首屏；展开后是双端滑杆，保存时按区间重新编码。
+        if (state.videoPath.isNotBlank() && state.videoDurationMs > 0) {
+            Card {
+                val dur = state.videoDurationMs
+                val lo = state.trimStartMs.coerceIn(0L, dur)
+                val hi = (if (state.trimEndMs > 0) state.trimEndMs else dur).coerceIn(lo, dur)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !state.working) {
+                            trimOpen = !trimOpen
+                            // 与封面帧共用同一块预览区域：同时只展开一个，避免两个播放器
+                            // 同时解码同一段视频占用内存
+                            if (trimOpen) coverOpen = false
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "裁剪视频",
+                        fontSize = Font.meta,
+                        fontWeight = FontWeight.Medium,
+                        color = tone.text,
+                    )
+                    Text(
+                        "${fmtMs(lo)} – ${fmtMs(hi)}（共 ${fmtMs(dur)}）",
+                        fontSize = Font.hint,
+                        color = tone.textMuted,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = Dim.gapSm),
+                    )
+                    Text(
+                        if (trimOpen) "收起" else "展开",
+                        fontSize = Font.hint,
+                        color = tone.accent,
+                    )
+                }
+                if (trimOpen) {
+                    Text(
+                        "拖动两端选择要保留的区间，预览框会实时显示当前拖动端的画面；保存时按区间重新编码裁剪，不拖动则保持整段原样。",
+                        fontSize = Font.meta,
+                        color = tone.textMuted,
+                        modifier = Modifier.padding(top = Dim.gapSm),
+                    )
+                    TrimFramePicker(
+                        videoPath = state.videoPath,
+                        rev = state.videoRev,
+                        durationMs = dur,
+                        trimStartMs = lo,
+                        trimEndMs = hi,
+                        enabled = !state.working,
+                        onTrimChange = vm::setLiveTrim,
+                    )
+                }
+            }
+        }
+
+        // 封面从视频抽帧：没另选图片，或上传的实况图（视频是抽出来的）时可用。
+        // 默认折叠成一行「当前时间 + 展开」，点开才显示预览与滑杆，保证主按钮和查看按钮留在第一屏。
+        if (state.videoPath.isNotBlank() && state.videoDurationMs > 0 &&
+            (state.imagePath.isBlank() || state.videoFromLivePhoto)
+        ) {
             Card {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !state.working) { coverOpen = !coverOpen },
+                        .clickable(enabled = !state.working) {
+                            coverOpen = !coverOpen
+                            if (coverOpen) trimOpen = false
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -192,7 +270,11 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 }
                 if (coverOpen) {
                     Text(
-                        "拖动下方滑杆，选择作为封面的那一帧",
+                        if (state.videoFromLivePhoto && !state.coverManual) {
+                            "当前沿用原图作为封面；拖动下方滑杆可从视频重新选取封面帧"
+                        } else {
+                            "拖动下方滑杆，选择作为封面的那一帧"
+                        },
                         fontSize = Font.meta,
                         color = tone.textMuted,
                         modifier = Modifier.padding(top = Dim.gapSm),
@@ -202,6 +284,8 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         rev = state.videoRev,
                         durationMs = state.videoDurationMs,
                         positionMs = state.coverPositionMs.coerceAtLeast(0L),
+                        rangeStartMs = state.trimStartMs,
+                        rangeEndMs = state.trimEndMs,
                         enabled = !state.working,
                         onPositionChange = vm::setLiveCoverPosition,
                     )
@@ -374,19 +458,17 @@ fun LiveScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
  *    最终位置一定会被处理。
  */
 @Composable
-private fun CoverFramePicker(
+private fun VideoFramePreview(
     videoPath: String,
     rev: Int,
-    durationMs: Long,
-    positionMs: Long,
-    enabled: Boolean,
-    onPositionChange: (Long) -> Unit,
+    seekTargetMs: Long,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val player = remember(videoPath, rev) {
         ExoPlayer.Builder(context)
             // 精确 seek：预览停在用户选中的时间点，而不是最近关键帧，
-            // 避免和保存时 ffmpeg 按毫秒抽出的帧差几帧
+            // 避免和保存时按毫秒抽出的帧差几帧
             .setSeekParameters(SeekParameters.EXACT)
             .build()
             .apply {
@@ -435,12 +517,9 @@ private fun CoverFramePicker(
         }
     }
 
-    val startMs = positionMs.coerceIn(0L, durationMs)
-    var dragMs by remember(videoPath, rev) { mutableFloatStateOf(startMs.toFloat()) }
-    val seekTarget = remember(videoPath, rev) { mutableLongStateOf(startMs) }
-
+    val latestTarget by rememberUpdatedState(seekTargetMs)
     LaunchedEffect(player, videoPath, rev) {
-        snapshotFlow { seekTarget.longValue }
+        snapshotFlow { latestTarget }
             .conflate()
             .collect { target ->
                 val frame = CompletableDeferred<Unit>()
@@ -453,30 +532,144 @@ private fun CoverFramePicker(
             }
     }
 
+    Box(
+        modifier
+            .fillMaxWidth()
+            .height(190.dp)
+            .clip(RoundedCornerShape(Dim.radiusSm))
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).also { tv -> player.setVideoTextureView(tv) }
+            },
+            update = { },
+            modifier = if (videoAspect.floatValue > 0f) {
+                Modifier
+                    .fillMaxHeight()
+                    .aspectRatio(videoAspect.floatValue)
+            } else {
+                Modifier.fillMaxSize()
+            },
+            onRelease = { tv -> player.clearVideoTextureView(tv) },
+        )
+    }
+}
+
+/**
+ * 视频裁剪选区间 + 实时预览。
+ *
+ * 与封面选帧共用 [VideoFramePreview]：拖动左端预览起点帧、拖动右端预览终点帧，
+ * 松手后区间通过 onTrimChange 写回状态；与品牌实况方案无关，全品牌通用。
+ */
+@Composable
+private fun TrimFramePicker(
+    videoPath: String,
+    rev: Int,
+    durationMs: Long,
+    trimStartMs: Long,
+    trimEndMs: Long,
+    enabled: Boolean,
+    onTrimChange: (Long, Long) -> Unit,
+) {
+    val dur = durationMs
+    val lo = trimStartMs.coerceIn(0L, dur)
+    val hi = (if (trimEndMs > 0L) trimEndMs else dur).coerceIn(lo, dur)
+        .let { if (it > lo) it else dur }
+    var seekTarget by remember(videoPath, rev) { mutableLongStateOf(lo) }
+    var previewLabel by remember(videoPath, rev) { mutableStateOf("起点") }
+
     Column(Modifier.fillMaxWidth().padding(top = Dim.gapSm)) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(190.dp)
-                .clip(RoundedCornerShape(Dim.radiusSm))
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).also { tv -> player.setVideoTextureView(tv) }
-                },
-                update = { },
-                modifier = if (videoAspect.floatValue > 0f) {
-                    Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(videoAspect.floatValue)
-                } else {
-                    Modifier.fillMaxSize()
-                },
-                onRelease = { tv -> player.clearVideoTextureView(tv) },
+        VideoFramePreview(
+            videoPath = videoPath,
+            rev = rev,
+            seekTargetMs = seekTarget,
+        )
+        Text(
+            "实时预览：$previewLabel ${fmtMs(seekTarget)} / ${fmtMs(dur)}",
+            fontSize = Font.hint,
+            color = tone.textMuted,
+            modifier = Modifier.padding(top = Dim.gapSm),
+        )
+        RangeSlider(
+            value = lo.toFloat()..hi.toFloat(),
+            onValueChange = { r ->
+                val ns = r.start.toLong().coerceIn(0L, dur)
+                val ne = r.endInclusive.toLong().coerceIn(0L, dur)
+                val startMoved = ns != lo
+                val endMoved = ne != hi
+                // 与 AppViewModel.setLiveTrim 的最短区间约束保持一致，预览对齐实际区间
+                val minSpan = minOf(200L, dur)
+                var a = ns
+                var b = ne
+                if (b - a < minSpan) b = (a + minSpan).coerceAtMost(dur)
+                if (b - a < minSpan) a = (b - minSpan).coerceAtLeast(0L)
+                when {
+                    startMoved && !endMoved -> {
+                        previewLabel = "起点"
+                        seekTarget = a
+                    }
+                    endMoved && !startMoved -> {
+                        previewLabel = "终点"
+                        seekTarget = b
+                    }
+                    else -> {
+                        // 两端同时变化（最短区间约束等）优先预览起点
+                        previewLabel = "起点"
+                        seekTarget = a
+                    }
+                }
+                onTrimChange(a, b)
+            },
+            valueRange = 0f..dur.toFloat(),
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().padding(top = Dim.gapSm),
+            colors = SliderDefaults.colors(
+                thumbColor = tone.accent,
+                activeTrackColor = tone.accent,
+                inactiveTrackColor = tone.border,
+                activeTickColor = Color.Transparent,
+                inactiveTickColor = Color.Transparent,
+            ),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("起点 ${fmtMs(lo)}", fontSize = Font.hint, color = tone.textMuted)
+            Text(
+                "区间时长 ${fmtMs((hi - lo).coerceAtLeast(0L))}",
+                fontSize = Font.hint,
+                color = tone.accent,
             )
+            Text("终点 ${fmtMs(hi)}", fontSize = Font.hint, color = tone.textMuted)
         }
+    }
+}
+
+@Composable
+private fun CoverFramePicker(
+    videoPath: String,
+    rev: Int,
+    durationMs: Long,
+    positionMs: Long,
+    enabled: Boolean,
+    onPositionChange: (Long) -> Unit,
+    rangeStartMs: Long = 0L,
+    rangeEndMs: Long = 0L,
+) {
+    // 滑杆范围跟随裁剪区间（没裁剪时就是 0..全长）
+    val rStart = rangeStartMs.coerceIn(0L, durationMs)
+    val rEnd = (if (rangeEndMs > 0) rangeEndMs else durationMs).coerceIn(rStart, durationMs)
+        .let { if (it > rStart) it else durationMs }
+    val startMs = positionMs.coerceIn(rStart, rEnd)
+    var dragMs by remember(videoPath, rev) { mutableFloatStateOf(startMs.toFloat()) }
+    var seekTarget by remember(videoPath, rev) { mutableLongStateOf(startMs) }
+
+    Column(Modifier.fillMaxWidth().padding(top = Dim.gapSm)) {
+        VideoFramePreview(
+            videoPath = videoPath,
+            rev = rev,
+            seekTargetMs = seekTarget,
+        )
         Row(
             Modifier.fillMaxWidth().padding(top = Dim.gapSm),
             verticalAlignment = Alignment.CenterVertically,
@@ -485,15 +678,15 @@ private fun CoverFramePicker(
                 value = dragMs,
                 onValueChange = {
                     dragMs = it
-                    seekTarget.longValue = it.toLong()
+                    seekTarget = it.toLong()
                 },
                 onValueChangeFinished = {
                     val finalMs = dragMs.toLong()
                     // 立即补一次最终位置，拖动过程中的节流不会漏掉松手时的帧
-                    seekTarget.longValue = finalMs
+                    seekTarget = finalMs
                     onPositionChange(finalMs)
                 },
-                valueRange = 0f..durationMs.toFloat(),
+                valueRange = rStart.toFloat()..rEnd.toFloat(),
                 enabled = enabled,
                 modifier = Modifier.weight(1f),
                 colors = SliderDefaults.colors(

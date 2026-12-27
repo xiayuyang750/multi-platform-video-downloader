@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# 交叉编译 QuickJS-NG（arm64-v8a），给 yt-dlp 当 JS 运行时用。
+# 交叉编译 QuickJS-NG（arm64-v8a / armeabi-v7a），给 yt-dlp 当 JS 运行时用。
 #
 # 为什么必须有它：YouTube 的播放地址带 n-sig / PO token 挑战，要用 JS 解。
 # 没有 JS 运行时时 yt-dlp 拿不到完整画质档，表现就是「只能解析出 360p」——
 # 这正是 Seal / YTDLnis 那类 App 解析失败的根因。
 #
-# 为什么选 quickjs-ng 而不是 Node/Deno：它只有一个可执行文件、体积 6MB
-# 上下、不依赖任何外部运行时，是唯一适合塞进 APK 的选择。
+# 为什么选 quickjs-ng 而不是 Node/Deno：它只有一个可执行文件、体积 1MB 上下、
+# 不依赖任何外部运行时，是唯一适合塞进 APK 的选择。
 #
 # 产物必须叫 libqjs.so：安卓只允许 nativeLibraryDir 下的文件被执行，
 # 而 AGP 只把 jniLibs/*.so 解包到那里（见 app/build.gradle.kts 的 useLegacyPackaging）。
 # 名字变了，所以要把完整路径显式告诉 yt-dlp（见 ytdlp_engine._base_opts）。
 #
+# v2.2.2：支持 armeabi-v7a（32 位老设备兼容包需要）。
 # 用法（Git Bash）：
-#   "D:/Dev-env/Git/usr/bin/bash.exe" android/tools/build-quickjs.sh
+#   "D:/Dev-env/Git/usr/bin/bash.exe" android/tools/build-quickjs.sh [arm64-v8a|armeabi-v7a]
 set -euo pipefail
 
 export PATH="/usr/bin:/bin:$PATH"
@@ -21,8 +22,13 @@ export PATH="/usr/bin:/bin:$PATH"
 NDK="/d/Dev-env/AndroidSDK/ndk-r30"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/windows-x86_64"
 API=26
-ABI=arm64-v8a
+ABI="${1:-arm64-v8a}"
 VER="0.17.0"
+
+case "$ABI" in
+  arm64-v8a|armeabi-v7a) ;;
+  *) echo "不支持的 ABI：$ABI（只支持 arm64-v8a / armeabi-v7a）" >&2; exit 1 ;;
+esac
 
 CMAKE="/d/Dev-env/Cpp/mingw64/bin/cmake.exe"
 NINJA="/d/Dev-env/Cpp/mingw64/bin/ninja.exe"
@@ -53,7 +59,7 @@ if [ ! -d "$SRC" ]; then
   tar -xf "$TARBALL" -C "$TMP"
 fi
 
-echo "==> cmake configure"
+echo "==> cmake configure ($ABI)"
 rm -rf "$BUILD"
 "$CMAKE" -S "$SRC" -B "$BUILD" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
@@ -72,7 +78,7 @@ echo "==> install"
 mkdir -p "$OUT"
 cp "$BUILD/qjs" "$OUT/libqjs.so"
 
-echo "==> done"
+echo "==> done ($ABI)"
 ls -l "$OUT/libqjs.so"
 "$TOOLCHAIN/bin/llvm-readelf" -h "$OUT/libqjs.so" | grep -E "Class|Machine|Type"
 "$TOOLCHAIN/bin/llvm-readelf" -l "$OUT/libqjs.so" | grep -E "LOAD" || true

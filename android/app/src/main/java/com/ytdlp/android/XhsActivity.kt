@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -95,9 +96,13 @@ class XhsActivity : Activity() {
             return
         }
 
+        // v2.2.2 防渗透：收紧 WebView 能力（禁止访问本地文件与调试）
+        WebView.setWebContentsDebuggingEnabled(false)
         val view = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             // **桌面版** UA。
             //
             // 试过移动版 UA（想让它天然适配手机）：页面内容确实能正常显示、也确实
@@ -119,6 +124,19 @@ class XhsActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
                     super.onPageStarted(v, url, favicon)
+                    // 短链展开后落在作者主页 / 搜索页等非作品页面：直接说明白，不等超时
+                    val pagePath = Uri.parse(url).path.orEmpty()
+                    val nonWork = when {
+                        pagePath.contains("/user/profile") ->
+                            "这是小红书作者主页链接，当前只支持单条作品。请点开具体作品后复制链接。"
+                        pagePath.startsWith("/search_result") ->
+                            "这是小红书搜索 / 话题页链接，不是单条作品。请点开具体作品后复制链接。"
+                        else -> null
+                    }
+                    if (nonWork != null) {
+                        deliver(null, nonWork)
+                        return
+                    }
                     noteIdFrom(url)?.let { expectedId = it }
                     v.evaluateJavascript(SILENCE_JS, null)
                 }

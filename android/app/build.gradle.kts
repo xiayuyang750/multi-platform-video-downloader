@@ -35,6 +35,30 @@ require(!licenseBaseUrl.contains("not-configured")) {
     "licenseBaseUrl 仍是占位地址，打出的包无法激活；请去掉该参数或传入真实授权服务地址。"
 }
 
+// 目标 ABI：默认 arm64-v8a；-Pabi=armeabi-v7a 构建 32 位老设备兼容包
+val targetAbi = (project.findProperty("abi") as String?)
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "arm64-v8a"
+require(targetAbi == "arm64-v8a" || targetAbi == "armeabi-v7a") {
+    "不支持的 abi=$targetAbi：只支持 arm64-v8a（默认）或 armeabi-v7a（32 位兼容包）。"
+}
+
+// Python 版本按 ABI 选择：
+// Chaquopy 17.0.0 的 Python 3.12+ target 只提供 arm64-v8a / x86_64，
+// 32 位 armeabi-v7a 最高只到 Python 3.11；而 yt-dlp 2026.12.12 要求 Python >= 3.11，
+// 所以 3.11 是 32 位兼容包唯一可用的版本。
+// buildPython 必须与 app 侧 Python 的大版本一致（微版本可不同）。
+val pyVersion = if (targetAbi == "armeabi-v7a") "3.11" else "3.12"
+val buildPythonExe = (project.findProperty("buildPython") as String?)
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: if (targetAbi == "armeabi-v7a") {
+        "D:/Dev-env/UV/python/cpython-3.11.16-windows-x86_64-none/python.exe"
+    } else {
+        "D:/Dev-env/Python312/python.exe"
+    }
+
 android {
     namespace = "com.ytdlp.android"
     // Compose BOM 2026.09.00 里的库要求 compileSdk ≥ 37，所以这里必须用
@@ -47,20 +71,23 @@ android {
         applicationId = "com.ytdlp.android"
         minSdk = 26
         targetSdk = 36
-        // 2.2.1：品牌自适应实况图保存、实况合成手动选封面帧、实况诊断 v2、
-        //        抖音解析提速与受限作品快速返回、解析页紧凑化与 X/小红书修复。
-        //        启用新版本命名规则，versionCode 按 major*100 + minor*10 + patch 映射为 221。
-        versionCode = 221
-        versionName = "2.2.1"
+        // 2.2.2：TikTok 预览修复、Cookie 分平台导入与智能合并、未激活每日 3 次、
+        //        解析历史操作为一行、实况视频裁剪与已有实况图重编辑、安装包瘦身、
+        //        防逆向防渗透加固、32 位兼容包（-Pabi=armeabi-v7a）。
+        //        versionCode 按 major*100 + minor*10 + patch 映射为 222。
+        versionCode = 222
+        versionName = "2.2.2"
 
         // 授权服务地址，见文件上方 licenseBaseUrl 的说明
         buildConfigField("String", "LICENSE_BASE_URL", "\"$licenseBaseUrl\"")
 
         ndk {
             // Chaquopy 的 Python 解释器是原生组件，必须显式声明 ABI。
-            // 只打 arm64-v8a：测试机是纯 arm64 设备，每多打一个 ABI 就多几 MB。
-            // 以后要跑模拟器再补 x86_64。
-            abiFilters += listOf("arm64-v8a")
+            // v2.2.2：默认只打 arm64-v8a（主包）；老设备兼容包单独构建：
+            //   gradlew assembleRelease -Pabi=armeabi-v7a
+            // 两个包共用同一 versionCode/签名，各自只含自己 ABI 的原生库，
+            // 避免把 32 位库塞进主包导致体积翻倍。
+            abiFilters += listOf(targetAbi)
         }
     }
 
@@ -128,10 +155,9 @@ androidComponents {
 
 chaquopy {
     defaultConfig {
-        // buildPython 的大版本必须和 app 的 Python 版本一致，微版本无所谓。
-        // 本机只装了 Python 3.12，所以 app 侧也用 3.12。
-        version = "3.12"
-        buildPython("D:/Dev-env/Python312/python.exe")
+        // 主包 arm64 用 3.12（本机 Python312）；32 位兼容包用 3.11（见文件上方 pyVersion 说明）。
+        version = pyVersion
+        buildPython(buildPythonExe)
 
         pip {
             // 必须锁版本：不锁时 Chaquopy 每次「清缓存重新构建」都会去 PyPI 取

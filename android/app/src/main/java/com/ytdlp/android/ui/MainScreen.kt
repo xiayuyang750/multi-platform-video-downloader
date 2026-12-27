@@ -66,6 +66,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ytdlp.android.engine.CookieStore
 import com.ytdlp.android.engine.Download
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -108,6 +109,17 @@ fun MainScreen(vm: AppViewModel) {
         if (openParse) {
             tab = Tab.Parse
             vm.consumeOpenParse()
+        }
+    }
+
+    // 解析失败卡片点「去更新 / 去导入 Cookie」：切到设置页并直接为对应平台拉起文件选择器
+    var settingsFocusCookie by remember { mutableStateOf<CookieStore.Platform?>(null) }
+    val openSettings by vm.openSettings.collectAsStateWithLifecycle()
+    LaunchedEffect(openSettings) {
+        openSettings?.let {
+            settingsFocusCookie = it
+            tab = Tab.Settings
+            vm.consumeOpenSettings()
         }
     }
 
@@ -193,7 +205,11 @@ fun MainScreen(vm: AppViewModel) {
                     Tab.History -> HistoryScreen(vm)
                     Tab.Live -> LiveScreen(vm)
                     Tab.Md5 -> Md5Screen(vm)
-                    Tab.Settings -> SettingsScreen(vm)
+                    Tab.Settings -> SettingsScreen(
+                        vm = vm,
+                        focusCookie = settingsFocusCookie,
+                        onFocusHandled = { settingsFocusCookie = null },
+                    )
                 }
             }
 

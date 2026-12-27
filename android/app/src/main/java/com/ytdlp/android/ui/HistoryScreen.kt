@@ -370,43 +370,43 @@ private fun HistoryItem(
                         }
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
-                    if (!noDownload) {
+                // 主操作行：下载（图集是「下载全部 + 下载第 N 张」并排）
+                if (!noDownload) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Dim.gap)) {
                         PrimaryButton(
                             text = if (isAudio) "下载 BGM"
                             else if (video.isGallery) "下载全部" else "下载",
                             onClick = if (isAudio) onDownloadBgm else onDownload,
                             modifier = Modifier.weight(1f),
                         )
-                    }
-                    if (video.isGallery) {
-                        // 和解析页一致：滑到哪张就能单独下哪张
-                        GhostButton(
-                            text = "下载第 ${page + 1} 张",
-                            onClick = { onDownloadPage(page + 1) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    } else {
-                        GhostButton(
-                            text = if (isAudio) "打开原音频" else "打开原视频",
-                            onClick = onOpenSource,
-                            modifier = Modifier.weight(1f),
-                        )
+                        if (video.isGallery) {
+                            // 和解析页一致：滑到哪张就能单独下哪张
+                            GhostButton(
+                                text = "下载第 ${page + 1} 张",
+                                onClick = { onDownloadPage(page + 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
-                if (video.isGallery) {
-                    Spacer(Modifier.height(Dim.gap))
-                    GhostButton(
-                        text = "打开原视频",
+                // 次操作行：复制链接 + 打开原视频/原音频并排一行（与解析页底部一致）。
+                // 旧版图集把「打开原视频」单独占一整行，和复制链接分散在两处，这次收拢。
+                Row(horizontalArrangement = Arrangement.spacedBy(Dim.gapSm)) {
+                    TonalButton(
+                        text = "复制链接",
+                        onClick = { onCopyText(video.sourceUrl) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TonalButton(
+                        text = if (isAudio) "打开原音频" else "打开原视频",
                         onClick = onOpenSource,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.weight(1f),
                     )
                 }
                 // BGM：平台给了原声直链才显示，历史记录里也能再次下载
                 // 音频页结果的主按钮已经是「下载 BGM」，这里不再重复
                 if (video.bgmUrl.isNotBlank() && !isAudio) {
-                    Spacer(Modifier.height(Dim.gap))
-                    GhostButton(
+                    TonalButton(
                         text = "下载 BGM",
                         onClick = onDownloadBgm,
                         modifier = Modifier.fillMaxWidth(),

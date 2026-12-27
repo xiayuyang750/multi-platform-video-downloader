@@ -8,6 +8,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 
 /**
@@ -30,8 +31,18 @@ import java.io.RandomAccessFile
  */
 object LivePhotoSynth {
 
-    /** 选中的一份素材：缓存副本 + 原始显示名 + 是图还是视频。 */
-    data class Picked(val file: File, val label: String, val isImage: Boolean)
+    /**
+     * 选中的一份素材：缓存副本 + 原始显示名 + 是图还是视频。
+     *
+     * [liveVideo] 仅在选中的图片本身是一张「单文件动态照片」时有值：里面内嵌的那段
+     * MP4 已被抽到 `video.mp4`，供合成页直接当视频用（可裁剪、可重选封面帧）。
+     */
+    data class Picked(
+        val file: File,
+        val label: String,
+        val isImage: Boolean,
+        val liveVideo: File? = null,
+    )
 
     private val IMAGE_EXTS = setOf(
         "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "heif",
@@ -67,9 +78,58 @@ object LivePhotoSynth {
             dst.outputStream().use { output -> input.copyTo(output) }
         } ?: throw IllegalStateException("读不到这个文件，可能已被移动或删除")
         // 选中的可能是「单文件动态照片」：JPEG 的 EOI 后面还挂着一段 MP4。
-        // 只留静态封面，否则后续会把别人的视频一起带进产物（详见 trimAppendedVideo）。
-        if (ext in IMAGE_EXTS) trimAppendedVideo(dst)
-        return Picked(dst, display, ext in IMAGE_EXTS)
+        // v2.2.2：先把内嵌视频抽出来给视频槽复用（用户可裁剪 / 重选封面帧），
+        // 再把图片里的追加段截掉，避免后续合成时两份视频互相冲突。
+        var liveVideo: File? = null
+        if (ext in IMAGE_EXTS) {
+            liveVideo = extractEmbeddedVideo(ctx, dst)
+            trimAppendedVideo(dst)
+        }
+        return Picked(dst, display, ext in IMAGE_EXTS, liveVideo)
+    }
+
+    /**
+     * 从单文件动态照片（小米 Motion Photo / OPPO O Live / 通用 XMP 内嵌）里抽出
+     * 末尾追加的 MP4，写到视频槽 `video.mp4`。
+     *
+     * 判据：JPEG 真正的 EOI 之后还有数据，且该数据以 `ftyp` box 开头（MP4/MOV 容器）。
+     * 抽不出来（普通图片、尾部只是垃圾字节）返回 null，不影响普通选图。
+     */
+    private fun extractEmbeddedVideo(ctx: Context, image: File): File? {
+        val end = jpegEnd(image) ?: return null
+        val len = image.length()
+        if (end <= 0 || end >= len - 16) return null
+        return runCatching {
+            RandomAccessFile(image, "r").use { raf ->
+                raf.seek(end)
+                val head = ByteArray(12)
+                if (raf.read(head) != 12) return null
+                if (String(head, 4, 4, Charsets.US_ASCII) != "ftyp") return null
+            }
+            val work = workDir(ctx)
+            // 不叫 video.mp4、也不清理 video.*：用户可能已经手动选过视频，
+            // 那个 video.mp4 还在用；这里写独立文件名，是否替换视频槽由 AppViewModel 决定
+            val dst = File(work, "embedded_live.mp4")
+            RandomAccessFile(image, "r").use { raf ->
+                raf.seek(end)
+                FileOutputStream(dst).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var left = len - end
+                    while (left > 0) {
+                        val n = raf.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        left -= n
+                    }
+                }
+            }
+            if (dst.length() <= 0) {
+                dst.delete()
+                null
+            } else {
+                dst
+            }
+        }.getOrNull()
     }
 
     /**

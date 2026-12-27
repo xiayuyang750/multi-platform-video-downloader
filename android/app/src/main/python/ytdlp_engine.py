@@ -246,6 +246,274 @@ def detect_platform(url: str) -> str:
     return "其他"
 
 
+def _canonical_x_url(url: str) -> str:
+    """把 X / Twitter 链接规范成 `https://x.com/<user>/status/<id>`。
+
+    去掉 `?Yg=...&s=19` / `?t=...` 这类分享跟踪参数与 `/i/web/` 前缀：
+    推文编号不变，但规范化后重新解析、历史去重、下载地址匹配都更稳定
+    （用户反馈部分带参链接反复解析失败、重新复制后又能成功）。
+    """
+    raw = (url or "").strip()
+    m = re.search(
+        r"(?:x|twitter)\.com/([^/?#]+)/status(?:es)?/(\d+)", raw, re.I
+    )
+    if m:
+        user = m.group(1)
+        tid = m.group(2)
+        if user.lower() != "i":
+            return f"https://x.com/{user}/status/{tid}"
+        return f"https://x.com/i/status/{tid}"
+    m = re.search(
+        r"(?:x|twitter)\.com/i/(?:web/)?status(?:es)?/(\d+)", raw, re.I
+    )
+    if m:
+        return f"https://x.com/i/status/{m.group(1)}"
+    return raw
+
+
+def cookie_platform_key(url: str) -> str:
+    """链接所属平台 → 分平台 Cookie 槽位 key（与 Kotlin CookieStore.Platform.key 对齐）。"""
+    host = urlparse(url or "").netloc.lower()
+    if not host:
+        return ""
+    if "tiktok.com" in host:
+        return "tiktok"
+    if "instagram.com" in host:
+        return "instagram"
+    if host == "x.com" or host.endswith(".x.com") or "twitter.com" in host:
+        return "x"
+    if "youtube.com" in host or "youtu.be" in host or "google.com" in host:
+        return "youtube"
+    return ""
+
+
+def non_work_link_hint(url: str, platform: str = "") -> str:
+    """识别「非单条作品」链接并给出精简说明（v2.2.2 扩展）。
+
+    覆盖 9 个支持平台：作者主页 / 直播 / 合集 / 搜索话题页 / 其他列表页。
+    这类链接平台不给单条作品数据，旧版会掉进 WebView 兜底或让 yt-dlp 报
+    Unsupported URL，最后被界面显示成网络错误 —— 用户以为是网络问题反复换节点。
+    规则按「先放行作品形态，再拦截非作品形态」组织，未命中的一律放行，
+    避免把各平台新形态的作品链接误判成非作品。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    # friendly_error 会把 yt-dlp 的原始报错传进来，里面可能回显跳转后的链接
+    if not raw.lower().startswith(("http://", "https://")):
+        m = re.search(r"https?://[^\s'\"<>]+", raw, re.I)
+        if not m:
+            return ""
+        raw = m.group(0)
+
+    p = platform or detect_platform(raw)
+    low = raw.lower()
+    u = urlparse(low)
+    host = (u.hostname or "").lower()
+    path = (u.path or "").rstrip("/")
+    query = u.query or ""
+
+    def hint(kind: str, label: str) -> str:
+        if kind == "profile":
+            return f"这是{label}作者主页链接，当前只支持单条作品。请点开具体作品后复制链接。"
+        if kind == "live":
+            return f"这是{label}直播链接，当前不支持直播解析。请换成已发布的作品链接。"
+        if kind == "collection":
+            return f"这是{label}合集链接，当前只支持单条作品。请点开其中一条作品复制链接。"
+        if kind == "search":
+            return f"这是{label}搜索 / 话题页链接，不是单条作品。请点开具体作品后复制链接。"
+        return f"这是{label}的非作品页面链接，当前只支持单条作品。请点开具体作品后复制链接。"
+
+    if p == "抖音":
+        # 短链先放行：展开后由 _parse_douyin 按落点再判断一次
+        if host == "v.douyin.com" or host.endswith(".v.douyin.com"):
+            return ""
+        if any(k in path for k in ("/video/", "/note/", "/slides/", "/music/")):
+            return ""
+        # 带作品编号的根路径（网页版「弹窗播放」链接）也是作品
+        if "modal_id=" in query or "aweme_id=" in query:
+            return ""
+        if host == "live.douyin.com" or path == "/live" or path.startswith("/live/"):
+            return hint("live", p)
+        if "/user/" in path or "/share/user/" in path:
+            return hint("profile", p)
+        if path.startswith("/collection/") or path == "/collection" or path.startswith("/channel/"):
+            return hint("collection", p)
+        if (path == "/search" or path.startswith("/search/")
+                or path == "/hashtag" or path.startswith("/hashtag/")):
+            return hint("search", p)
+        if (path in ("", "/") or path == "/discover" or path.startswith("/discover/")
+                or path == "/hot" or path.startswith("/hot/")
+                or path.startswith("/jingxuan") or path.startswith("/recommend")
+                or path == "/follow" or path.startswith("/follow/")
+                or path == "/friend" or path.startswith("/friend/")):
+            return hint("other", p)
+        return ""
+
+    if p == "TikTok":
+        if host in ("vm.tiktok.com", "vt.tiktok.com") or host.endswith(".vm.tiktok.com"):
+            return ""
+        if "/video/" in path or "/photo/" in path:
+            return ""
+        if (path == "/live" or path.startswith("/live/")
+                or re.search(r"/@[^/]+/live(?:$|/)", path)):
+            return hint("live", p)
+        if ("/collection/" in path or "/music/" in path or path == "/music"):
+            return hint("collection", p)
+        if path == "/search" or path.startswith("/search") or "/tag/" in path:
+            return hint("search", p)
+        if (path.startswith("/foryou") or path.startswith("/following")
+                or path.startswith("/discover")):
+            return hint("other", p)
+        if re.search(r"/@[^/]+", path):
+            return hint("profile", p)
+        if path in ("", "/"):
+            return hint("other", p)
+        return ""
+
+    if p == "YouTube":
+        if host == "youtu.be" or host.endswith(".youtu.be"):
+            return "" if path not in ("", "/") else hint("other", p)
+        if path == "/watch" and re.search(r"(^|&)v=", query):
+            return ""
+        if path.startswith("/shorts/") and len(path) > len("/shorts/"):
+            return ""
+        if path.startswith("/live/") and len(path) > len("/live/"):
+            return ""
+        if path.startswith("/embed/") or path.startswith("/v/"):
+            return ""
+        if re.search(r"^/(@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/live(?:/|$)", path):
+            return hint("live", p)
+        if path == "/playlist" or path.startswith("/playlist/"):
+            return hint("collection", p)
+        if path == "/results" or path.startswith("/results/") or path.startswith("/hashtag/"):
+            return hint("search", p)
+        if (path.startswith("/@") or path.startswith("/channel/")
+                or path.startswith("/c/") or path.startswith("/user/")):
+            return hint("profile", p)
+        if (path == "/feed" or path.startswith("/feed/")
+                or path in ("", "/", "/live", "/shorts")):
+            return hint("other", p)
+        return ""
+
+    if p == "Instagram":
+        if re.match(r"^/(p|reel|tv)/[^/]+", path):
+            return ""
+        if path.startswith("/explore/tags/"):
+            return hint("search", p)
+        if path == "/explore" or path.startswith("/explore/"):
+            return hint("other", p)
+        if path == "/reels" or path.startswith("/reels/"):
+            return hint("other", p)
+        if path == "/stories" or path.startswith("/stories/"):
+            return hint("other", p)
+        if path == "/direct" or path.startswith("/direct/"):
+            return hint("other", p)
+        seg = [s for s in path.split("/") if s]
+        if len(seg) == 1 and seg[0] not in (
+            "p", "reel", "reels", "tv", "stories", "explore", "direct", "accounts",
+        ):
+            return hint("profile", p)
+        return ""
+
+    if p == "小红书":
+        if host == "xhslink.cn" or host.endswith(".xhslink.cn") or host == "xhslink.com" or host.endswith(".xhslink.com"):
+            return ""
+        if path.startswith("/explore/") and len(path) > len("/explore/"):
+            return ""
+        if path.startswith("/discovery/item/") and len(path) > len("/discovery/item/"):
+            return ""
+        if "/user/profile" in path:
+            return hint("profile", p)
+        if path.startswith("/search_result") or path.startswith("/search/"):
+            return hint("search", p)
+        if path in ("", "/", "/explore", "/discovery/item"):
+            return hint("other", p)
+        return ""
+
+    if p == "快手":
+        if host == "v.kuaishou.com" or host.endswith(".v.kuaishou.com"):
+            return ""
+        if path.startswith("/short-video/") and len(path) > len("/short-video/"):
+            return ""
+        if path.startswith("/fw/photo/") and len(path) > len("/fw/photo/"):
+            return ""
+        if (host == "live.kuaishou.com" or path == "/live" or path.startswith("/live/")
+                or "/fw/live/" in path):
+            return hint("live", p)
+        if path == "/profile" or path.startswith("/profile/") or "/profile/" in path:
+            return hint("profile", p)
+        if path == "/search" or path.startswith("/search/"):
+            return hint("search", p)
+        if path == "/discover" or path.startswith("/discover/") or path in ("", "/"):
+            return hint("other", p)
+        return ""
+
+    if p == "B站":
+        if host == "b23.tv" or host.endswith(".b23.tv"):
+            return ""
+        if (re.search(r"/video/(bv[0-9a-z]+|av\d+)", path) or "/video/bv" in path
+                or "/video/av" in path):
+            return ""
+        if path.startswith("/bangumi/play/"):
+            return ""
+        if host == "live.bilibili.com" or path == "/live" or path.startswith("/live/"):
+            return hint("live", p)
+        if host == "search.bilibili.com" or path.startswith("/search"):
+            return hint("search", p)
+        if (host == "space.bilibili.com" or path == "/space" or path.startswith("/space/")):
+            return hint("profile", p)
+        if path.startswith("/channel/") or path.startswith("/medialist/"):
+            return hint("collection", p)
+        if host == "t.bilibili.com" or path in ("", "/"):
+            return hint("other", p)
+        return ""
+
+    if p == "微博":
+        if host == "s.weibo.com" or host.endswith(".s.weibo.com") or path.startswith("/search"):
+            return hint("search", p)
+        if host == "live.weibo.com" or path.startswith("/l/wblive"):
+            return hint("live", p)
+        if (path.startswith("/u/") or path.startswith("/n/")
+                or path == "/profile" or path.startswith("/profile/")):
+            return hint("profile", p)
+        if path in ("", "/"):
+            return hint("other", p)
+        return ""
+
+    if p == "X":
+        if re.search(r"/status/\d+", path):
+            return ""
+        if path == "/home" or path.startswith("/home/") or path.startswith("/explore"):
+            return hint("other", p)
+        if path == "/search" or path.startswith("/search/"):
+            return hint("search", p)
+        if path.startswith("/i/lists") or path == "/lists" or path.startswith("/lists/"):
+            return hint("collection", p)
+        if path == "/spaces" or path.startswith("/spaces/"):
+            return hint("live", p)
+        if path.startswith("/hashtag/"):
+            return hint("search", p)
+        if path.startswith("/communities"):
+            return hint("other", p)
+        if path.startswith("/i/"):
+            return hint("other", p)
+        seg = [s for s in path.split("/") if s]
+        reserved = {
+            "home", "explore", "search", "notifications", "messages", "settings",
+            "compose", "login", "logout", "signup", "i", "intent", "share",
+            "hashtag", "lists", "spaces", "communities", "tos", "privacy",
+            "download", "jobs", "about", "account", "oauth",
+        }
+        if len(seg) == 1 and seg[0] not in reserved:
+            return hint("profile", p)
+        if path in ("", "/"):
+            return hint("other", p)
+        return ""
+
+    return ""
+
+
 # ==================== 抖音：直接调公开接口 ====================
 # 这条路径的发现过程：对比一个能稳定解析抖音的参考实现，从它的 dex 里
 # 提取字符串后发现它调的是 aweme.snssdk.com 这个接口，并把 UA 伪装成
@@ -285,6 +553,15 @@ _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# TikTok 的播放 / 图片 CDN 会校验 Referer + UA（ExoPlayer 默认 UA 会被 403，
+# 界面表现就是解析成功但预览黑屏/停在封面）。下载侧与预览侧统一用这一组头。
+TIKTOK_REFERER = "https://www.tiktok.com/"
+
+
+def _is_tiktok_cdn(url: str) -> bool:
+    low = (url or "").lower()
+    return "tiktokcdn" in low or "tiktokv.com" in low or "tiktok.com" in low
 
 
 def _image_url_score(url: str) -> tuple:
@@ -1377,6 +1654,12 @@ def friendly_error(raw: str, platform: str = "", url: str = "") -> str:
 
     # TikTok 的 /photo/<id> 与 /foryou 都统一报 Unsupported URL，但原因完全不同，
     # 且都不是「缺 Cookie」能解决的：按链接形态直接给准确说明。
+    if "unsupported url" in low_text:
+        # 链接可能被短链跳转过：按原始链接 + yt-dlp 报错里回显的地址都认一遍
+        prof = non_work_link_hint(url, platform) or non_work_link_hint(text, platform)
+        if prof:
+            return prof
+
     if platform == "TikTok" and "unsupported url" in low_text:
         if "/photo/" in low_url:
             return (
@@ -2362,6 +2645,26 @@ class Engine:
     def cookie_file(self) -> str:
         return (self._user.get("cookies_file") or "").strip()
 
+    def cookie_file_for(self, url: str) -> str:
+        """按链接所属平台挑 Cookie 文件（v2.2.2 起分平台存储）。
+
+        优先级：平台专属文件（`cookie_files` 映射）→ 旧版单文件 `cookies_file`。
+        平台已经在映射里、但文件被删了，就不再回退旧文件 —— 否则用户清空某平台
+        Cookie 后又会悄悄复活旧 Cookie。
+        """
+        key = cookie_platform_key(url)
+        mapping = self._user.get("cookie_files") or {}
+        if isinstance(mapping, dict) and key:
+            path = str(mapping.get(key) or "").strip()
+            if path and os.path.isfile(path):
+                return path
+            if key in mapping:
+                return ""
+        legacy = self.cookie_file
+        if legacy and os.path.isfile(legacy):
+            return legacy
+        return ""
+
     @property
     def gallery_author_folder(self) -> bool:
         """图集 / 图文是否按作者名建子目录（默认开，保持原有行为）。
@@ -2410,6 +2713,24 @@ class Engine:
         self._user["cookies_file"] = (path or "").strip()
         self._save_user()
         return self._user["cookies_file"]
+
+    def set_cookie_files(self, raw: str) -> str:
+        """设置分平台 Cookie 映射（JSON：{"tiktok": "/path/...", ...}）。
+
+        Kotlin 侧的 CookieStore 维护每个平台一个文件，改完导入/清除后把整张
+        映射推过来；引擎只按链接域名取对应文件，不再关心文件怎么来的。
+        """
+        try:
+            data = json.loads(raw or "{}")
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        self._user["cookie_files"] = {
+            str(k): str(v) for k, v in data.items() if v
+        }
+        self._save_user()
+        return json.dumps(self._user["cookie_files"], ensure_ascii=False)
 
     def set_gallery_author_folder(self, enabled: bool) -> dict:
         """图集保存位置：开 = 下载目录/作者名/…，关 = 直接下载目录/…。"""
@@ -2489,8 +2810,9 @@ class Engine:
 
         # Cookie 按平台决定是否带：X/Instagram 不带会失败，
         # 而 YouTube 带了会把画质从 1080p 降到 360p，所以不能一律带上。
+        # v2.2.2：分平台取 Cookie —— 只带该平台自己那份文件，互不覆盖。
         if force_cookies or self.platform_rule(url).get("use_cookies"):
-            path = self.cookie_file
+            path = self.cookie_file_for(url)
             if path and os.path.isfile(path):
                 opts["cookiefile"] = path
         return opts
@@ -2508,11 +2830,11 @@ class Engine:
         # 时，无论有没有 Cookie 都解析不了；这时候再补「你还没导入 Cookie」纯属误导。
         if any(k in low for k in ("unsupported url", "there is no video in this post",
                                   "no video formats found", "no video could be found",
-                                  "not a valid url")):
+                                  "not a valid url", "profile", "homepage")):
             return ""
-        path = self.cookie_file
+        path = self.cookie_file_for(url)
         if not path:
-            return "\n提示：该平台需要 Cookie 才能解析，但你还没导入 Cookie 文件（可在「设置」里选择）。"
+            return "\n提示：该平台需要 Cookie 才能解析，但你还没导入这个平台的 Cookie（可在「设置 → Cookie」里导入）。"
         if not os.path.isfile(path):
             return f"\n提示：已导入的 Cookie 文件找不到了（{path}），请重新导入。"
         # 平台把请求送进登录页 / 验证码页时，成因是「这次请求被判成了自动化」，
@@ -2527,6 +2849,29 @@ class Engine:
             return ("\n提示：Cookie 可能已过期。请重新导出并导入 —— "
                     "导出前要确保浏览器里处于登录状态。")
         return ""
+
+    def _cookie_error_fields(self, url: str, err: str = "") -> dict:
+        """解析失败时给界面返回结构化的 Cookie 状态（v2.2.2）。
+
+        返回值会合并进 parse_url 的失败 JSON：
+          - cookie_platform: tiktok / instagram / x / youtube（与 CookieStore key 对齐）
+          - cookie_invalid : True  → 已导入但登录态失效，界面显示「去更新 Cookie」
+          - cookie_missing : True  → 还没导入/文件丢失，界面显示「去导入 Cookie」
+
+        只依据 _cookie_hint 的同一套判据（不含 captcha / 链接形态不支持），
+        避免把网络错误、不支持链接误报成 Cookie 过期。
+        """
+        key = cookie_platform_key(url)
+        if not key:
+            return {}
+        hint = self._cookie_hint(url, err)
+        if not hint:
+            return {}
+        if "可能已过期" in hint:
+            return {"cookie_platform": key, "cookie_invalid": True}
+        if "还没导入" in hint or "找不到" in hint:
+            return {"cookie_platform": key, "cookie_missing": True}
+        return {}
 
     # ---- 解析 ----
 
@@ -2546,6 +2891,16 @@ class Engine:
             }
 
         platform = detect_platform(url)
+
+        # X 链接先规范化：去掉分享跟踪参数，统一成 x.com/<user>/status/<id>
+        if platform == "X":
+            url = _canonical_x_url(url)
+
+        # 作者主页 / 个人页链接：直接给明确说明，不走 yt-dlp、更不走 WebView 兜底
+        # （v2.2.2：以前掉进 WebView 后报「页面没能加载完成」，误导成网络问题）
+        profile_err = non_work_link_hint(url, platform)
+        if profile_err:
+            return {"ok": False, "error": profile_err}
 
         # 抖音直接走自己的链路，不再先跑一遍 yt-dlp：抖音的接口要 a_bogus 签名
         # 加登录态，HTTP 客户端两样都拿不到，yt-dlp 必然 403 —— 先跑纯粹是白等。
@@ -2647,7 +3002,7 @@ class Engine:
             # 已经导入 Cookie 时，单次回退带 Cookie 重试（可能降画质，但总比全失败好）。
             if (platform == "YouTube" and "sign in to confirm" in raw.lower()
                     and not opts.get("cookiefile")
-                    and self.cookie_file and os.path.isfile(self.cookie_file)):
+                    and self.cookie_file_for(url)):
                 logger_cookie = _Logger()
                 opts_cookie = self._base_opts(url, force_cookies=True)
                 opts_cookie["format"] = "bv*+ba/b"
@@ -2665,7 +3020,11 @@ class Engine:
             if platform == "X":
                 # 走到这儿说明第三方和 yt-dlp 都失败了，两段原因都要给出来
                 tip = friendly_error(raw, platform, url) + self._cookie_hint(url, raw)
-                return {"ok": False, "error": (x_err + "\n" if x_err else "") + tip}
+                return {
+                    **self._cookie_error_fields(url, raw),
+                    "ok": False,
+                    "error": (x_err + "\n" if x_err else "") + tip,
+                }
             if platform == "小红书":
                 # 正常走不到这里了（小红书在上面就短路成浏览器模式）。
                 # 留着是因为 yt-dlp 那条路的**报错翻译**（PLATFORM_ERROR_HINTS）与
@@ -2693,6 +3052,7 @@ class Engine:
                     "error": "这条微博是图文 / 图集类内容，正在改用浏览器模式读取。",
                 }
             return {
+                **self._cookie_error_fields(url, raw),
                 "ok": False,
                 "error": friendly_error(raw, platform, url) + self._cookie_hint(url, raw),
             }
@@ -2801,6 +3161,11 @@ class Engine:
             music_id = info.get("music_id") or ""
             if music_id:
                 return self._parse_douyin_music(url, music_id)
+            # 短链展开后落在作者主页 / 个人页：明确告诉用户链接不支持，
+            # 不再因为「没有作品 ID」就降级 WebView 白等几秒还报网络错误。
+            prof = non_work_link_hint(info.get("final_url") or url, "抖音")
+            if prof:
+                return {"ok": False, "error": prof}
         try:
             return self._parse_douyin_via_api(url, info, resolve_s)
         except _DouyinBlocked as exc:
@@ -3207,6 +3572,11 @@ class Engine:
             final, html = _ks_fetch(url)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"打开快手页面失败：{type(exc).__name__}: {exc}"}
+
+        # 短链展开后落在主播主页 / 直播间 / 搜索页等非作品页面：直接说明白
+        nw = non_work_link_hint(final, "快手")
+        if nw:
+            return {"ok": False, "error": nw}
 
         # 快手音频页（musicId/musicType）是 H5 + 签名接口，当前未做登录签名。
         # 先给一句明确指引，别让它落到「暂不支持这种快手内容」的模糊报错里。
@@ -3861,6 +4231,11 @@ class Engine:
                 return {"ok": False, "error": "已经有一个下载任务在进行，等它完成再试。"}
             self._dl_busy = True
 
+        # 与视频下载一致：同步写 starting 状态，避免保活服务/轮询在后台线程
+        # 还没启动时读到上一条 done/idle 就误判任务已结束
+        self.dl_state.update(type="starting", active=True, percent=None,
+                             path="", message="", url="", files=[])
+
         def work() -> None:
             try:
                 os.makedirs(self._output_dir, exist_ok=True)
@@ -3985,6 +4360,8 @@ class Engine:
         if "douyinvod.com" in target:
             # 抖音直链来自浏览器监听，其 CDN 会校验 Referer，不带会被拒
             headers["Referer"] = "https://www.douyin.com/"
+        elif _is_tiktok_cdn(target):
+            headers["Referer"] = TIKTOK_REFERER
         elif "mpvideo.qpic.cn" in target:
             # 公众号视频：带不带 Referer 决定 200 还是 403（实测）
             headers["Referer"] = WECHAT_REFERER
@@ -4059,64 +4436,97 @@ class Engine:
 
     def _ranged_get(self, target: str, path: str, total: int,
                     headers: dict, timeout: int, workers: int) -> None:
-        """把 total 个字节切成 workers 块，各线程按自己的偏移并行写。"""
+        """把 total 个字节切成小块，各线程按自己的偏移并行写，失败自动续传重试。
+
+        v2.2.2 修复：原来每个线程只发一次请求、一口气读完约 1/6 个文件，
+        没有任何重试。X（video.twimg.com）这类大文件（4K / 几十 MB）在连接
+        被 CDN 中断或空闲断开时就整任务失败；用户实测下到一半报「连不上网络
+        （连接被中断）」。现在改为 1MB 小块队列，每块独立请求，断线后从
+        已写入的偏移继续 Range 请求（最多 5 次、递增退避），不会整份重下。
+        """
         # 先把文件按总长度撑开：各线程往自己的偏移上写，不预分配的话，
         # 先写完的那个线程会把文件截断，后面写的偏移就全丢了。
         with open(path, "wb") as f:
             f.truncate(total)
 
-        spans = []
-        span_size = max(_DIRECT_READ, -(-total // workers))
+        chunk_size = _DIRECT_READ
+        chunks = []
         start = 0
         while start < total:
-            end = min(start + span_size, total) - 1
-            spans.append((start, end))
+            end = min(start + chunk_size, total) - 1
+            chunks.append((start, end))
             start = end + 1
 
         lock = threading.Lock()
         abort = threading.Event()
-        state = {"got": 0, "err": None}
+        state = {"got": 0, "err": None, "next": 0}
         started = time.time()
+        max_attempts = 5
 
-        def worker(span: tuple) -> None:
-            s, e = span
-            if abort.is_set():
-                return
-            try:
-                req = urllib.request.Request(
-                    target, headers={**headers, "Range": f"bytes={s}-{e}"}
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    if resp.status != 206:
-                        # 探测说支持、真拉时又回 200：此时响应体是整个文件，
-                        # 照偏移写会写坏，宁可整个失败
-                        raise RuntimeError("服务端未按 Range 返回（期望 206）")
-                    # 每个线程开自己的句柄：共用一个 file 对象时各线程的
-                    # seek 与 write 会互相穿插，写出来的内容会错位
-                    f = open(path, "r+b")
-                    try:
-                        f.seek(s)
-                        pos = s
-                        while pos <= e:
-                            buf = resp.read(min(_DIRECT_READ, e - pos + 1))
-                            if not buf:
-                                break
-                            f.write(buf)
-                            pos += len(buf)
-                            with lock:
-                                state["got"] += len(buf)
-                                got = state["got"]
-                            self._direct_report(got, total, started)
-                    finally:
-                        f.close()
-            except Exception as exc:  # noqa: BLE001
+        def get_chunk(s: int, e: int) -> None:
+            pos = s
+            attempt = 0
+            while pos <= e:
+                if abort.is_set():
+                    return
+                try:
+                    req = urllib.request.Request(
+                        target, headers={**headers, "Range": f"bytes={pos}-{e}"}
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        if resp.status != 206:
+                            # 探测说支持、真拉时又回 200：此时响应体是整个文件，
+                            # 照偏移写会写坏，宁可整个失败
+                            raise RuntimeError("服务端未按 Range 返回（期望 206）")
+                        m = re.match(
+                            r"bytes\s+(\d+)-", resp.headers.get("Content-Range") or ""
+                        )
+                        if m and int(m.group(1)) != pos:
+                            raise RuntimeError(
+                                f"服务端返回的 Range 起点不符：{m.group(1)} != {pos}"
+                            )
+                        # 每个块开自己的句柄：共用一个 file 对象时各线程的
+                        # seek 与 write 会互相穿插，写出来的内容会错位
+                        with open(path, "r+b") as f:
+                            f.seek(pos)
+                            while pos <= e:
+                                buf = resp.read(min(_DIRECT_READ, e - pos + 1))
+                                if not buf:
+                                    # 连接提前结束：保留已写位置，下面按 pos 续传
+                                    raise RuntimeError("连接提前结束（数据未收完）")
+                                f.write(buf)
+                                pos += len(buf)
+                                with lock:
+                                    state["got"] += len(buf)
+                                    got = state["got"]
+                                self._direct_report(got, total, started)
+                except Exception as exc:  # noqa: BLE001
+                    if abort.is_set():
+                        return
+                    attempt += 1
+                    if attempt > max_attempts:
+                        with lock:
+                            if state["err"] is None:
+                                state["err"] = exc
+                        abort.set()
+                        return
+                    wait = min(2.0, 0.4 * attempt)
+                    print(f"[engine] 分块连接中断（{pos}-{e}，第 {attempt} 次），"
+                          f"{wait:.1f}s 后续传：{exc}")
+                    time.sleep(wait)
+
+        def worker() -> None:
+            while not abort.is_set():
                 with lock:
-                    if state["err"] is None:
-                        state["err"] = exc
-                abort.set()
+                    idx = state["next"]
+                    if idx >= len(chunks):
+                        return
+                    state["next"] = idx + 1
+                s, e = chunks[idx]
+                get_chunk(s, e)
 
-        threads = [threading.Thread(target=worker, args=(sp,), daemon=True)
-                   for sp in spans]
+        threads = [threading.Thread(target=worker, daemon=True)
+                   for _ in range(max(1, min(workers, len(chunks))))]
         for t in threads:
             t.start()
         for t in threads:
@@ -4289,6 +4699,8 @@ class Engine:
             headers["Referer"] = "https://www.douyin.com/"
         elif _platform == "微博":
             headers["Referer"] = "https://weibo.com/"
+        elif _platform == "TikTok":
+            headers["Referer"] = TIKTOK_REFERER
         for i, item in items:
             src = (item or {}).get("url") or ""
             if not src:
@@ -4646,6 +5058,13 @@ class Engine:
             if "douyinvod.com" in target:
                 # 抖音直链来自浏览器监听，其 CDN 会校验 Referer，不带会被拒
                 opts["http_headers"] = {"Referer": "https://www.douyin.com/"}
+            elif _is_tiktok_cdn(target):
+                # TikTok 与预览侧统一：Referer + 浏览器 UA。yt-dlp 自己的 UA 一般也能下，
+                # 但两端对齐后可避免「预览能播、下载 403」这类不一致。
+                opts["http_headers"] = {
+                    "Referer": TIKTOK_REFERER,
+                    "User-Agent": _BROWSER_UA,
+                }
 
             opts["logger"] = logger
 
@@ -4663,8 +5082,19 @@ class Engine:
             self._finish_download(url, path)
         except Exception as exc:  # noqa: BLE001
             raw = logger.last_error or f"{type(exc).__name__}: {exc}"
-            self.dl_state.update(type="error", active=False,
-                                 message=friendly_error(raw))
+            low = raw.lower()
+            if any(k in low for k in (
+                "连接提前结束", "incompleteread", "connectionreset",
+                "connection aborted", "connection refused", "unexpected_eof",
+                "timed out", "timeout", "unreachable",
+            )):
+                # 下载中途断网 / 连接被 CDN 切断：区别于「解析不到内容」，
+                # 直链路径已自动续传重试过，这里把原因如实说清楚
+                msg = ("下载中断：网络连接不稳定或被中断（已自动重试仍未完成）。"
+                       "请检查网络后重新下载。")
+            else:
+                msg = friendly_error(raw)
+            self.dl_state.update(type="error", active=False, message=msg)
         finally:
             with self._dl_lock:
                 self._dl_busy = False
@@ -4734,23 +5164,58 @@ class Engine:
             return {"ok": False, "error": "这一端没有可用的 ffmpeg"}
         if not os.path.isfile(video):
             return {"ok": False, "error": "视频文件不在了"}
-        # -ss 放在 -i 前面 = 快速定位（定位到该时间点之后最近的关键帧，
-        # 不精确到毫秒，但封面本来就不要求逐帧精确）；
-        # -frames:v 1 只取一帧；-q:v 2 是 JPEG 质量（2 接近最高，体积仍可控）
-        cmd = [
-            self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", f"{max(0.0, float(at_sec)):.3f}", "-i", video,
-            "-frames:v", "1", "-q:v", "2",
-            dst,
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=120)
-            if proc.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+
+        # v2.2.2 修复偶发「抽取封面失败」：
+        # 1) 目标文件先删掉 —— cover.jpg 是固定缓存路径，旧文件残留会让
+        #    「ffmpeg 没写出新帧」被误判成成功（用了上一次的封面）；
+        # 2) 先快速定位（-ss 在 -i 前，关键帧粒度）；当定位点落在最后一帧
+        #    之后 / 视频时长元数据偏大 / 裁剪后实际变短时，快速定位可能输出
+        #    0 帧 —— 改为精确 seek（-ss 在 -i 后）重试；
+        # 3) 仍失败再退到稍早时间点和首帧，正常视频至少能抽到第一帧。
+        target = max(0.0, float(at_sec or 0.0))
+        candidates = [(target, True), (target, False)]
+        if target > 0.25:
+            candidates.append((max(0.0, target - 1.0), False))
+        candidates.extend([(0.0, True), (0.0, False)])
+
+        last_err = ""
+        seen = set()
+        for sec, fast in candidates:
+            key = (round(sec, 3), fast)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if os.path.exists(dst):
+                    os.remove(dst)
+            except OSError:
+                pass
+            stamp = f"{sec:.3f}"
+            if fast:
+                cmd = [
+                    self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", stamp, "-i", video,
+                    "-frames:v", "1", "-q:v", "2", "-an",
+                    dst,
+                ]
+            else:
+                cmd = [
+                    self._ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", video, "-ss", stamp,
+                    "-frames:v", "1", "-q:v", "2", "-an",
+                    dst,
+                ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=120)
+                if (proc.returncode == 0 and os.path.isfile(dst)
+                        and os.path.getsize(dst) > 0):
+                    return {"ok": True, "error": ""}
                 err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-                return {"ok": False, "error": err[-200:] or "抽帧失败"}
-        except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"抽帧失败：{exc}"}
-        return {"ok": True, "error": ""}
+                last_err = err[-200:] or f"ffmpeg 退出码 {proc.returncode}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"抽帧异常：{exc}"
+            print(f"[engine] 抽封面失败（{stamp}s, fast={fast}）：{last_err[-120:]}")
+        return {"ok": False, "error": last_err or "抽帧失败"}
 
     def _remux_video_md5(self, src: str, dst: str, stamp: str) -> None:
         """ffmpeg 无损重封装。dst 允许等于 src（原地改写）。失败抛异常、不留 dst。"""
@@ -5156,6 +5621,11 @@ def set_output_dir(path: str) -> str:
 
 def set_cookies_file(path: str) -> str:
     return json.dumps(_get().set_cookies_file(path), ensure_ascii=False)
+
+
+def set_cookie_files(raw: str) -> str:
+    """分平台 Cookie 映射（JSON 字符串），由 Kotlin CookieStore 推送。"""
+    return _get().set_cookie_files(raw)
 
 
 def set_rewrite_md5(enabled: bool) -> str:

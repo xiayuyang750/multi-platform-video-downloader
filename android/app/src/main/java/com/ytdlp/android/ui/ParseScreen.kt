@@ -247,8 +247,14 @@ fun ParseScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                 Spacer12()
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.spacedBy(Dim.gapSm, Alignment.End),
                 ) {
+                    state.cookiePlatform?.let { platform ->
+                        TonalButton(
+                            text = if (state.cookieInvalid) "去更新 Cookie" else "去导入 Cookie",
+                            onClick = { vm.openCookieSettings(platform) },
+                        )
+                    }
                     TonalButton(text = "清空结果", onClick = vm::clearParse)
                 }
             }

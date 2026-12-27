@@ -61,7 +61,7 @@ fun LicenseDialog(
         text = {
             Column {
                 Text(
-                    "未激活可以免费解析 ${LicenseStore.TRIAL_TOTAL} 次，用完需要输入密钥继续使用。",
+                    "未激活每天可免费解析 ${LicenseStore.TRIAL_PER_DAY} 次（次日 0 点重置），当天用完需要输入密钥继续使用。",
                     fontSize = Font.meta,
                     lineHeight = 20.sp,
                     color = tone.textMuted,

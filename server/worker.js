@@ -5,8 +5,9 @@
  * App 侧只负责上报设备码、保存服务端签发的 token，不参与判定。
  *
  * 依赖的环境变量（在 Cloudflare 里配置，不要写进代码）：
- *   LICENSE_SECRET  HMAC 签名密钥，随便一串足够长的随机字符
- *   ADMIN_TOKEN     管理接口口令，只有你自己知道
+ *   LICENSE_PRIVATE_KEY  签发 v2 token 的 ECDSA P-256 私钥（PKCS#8 PEM / base64 DER / JWK）
+ *   LICENSE_SECRET        旧版 HMAC token 校验密钥（仅用于兼容老版本客户端，可保留）
+ *   ADMIN_TOKEN           管理接口口令，只有你自己知道
  * 依赖的 KV 绑定：
  *   LICENSES        存放密钥记录
  */
@@ -20,6 +21,14 @@ const TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 天
 const ADMIN_MAX_FAILS = 8;
 const ADMIN_FAIL_WINDOW_MS = 5 * 60 * 1000;
 const adminFailures = new Map();
+
+// v2.2.2 防渗透：激活 / 校验接口的凭证失败限流（按 IP）。
+// 只统计「密钥不存在 / token 无效 / 参数畸形」这类凭证失败，正常启动校验不计入，
+// 所以正常用户不会被拦；暴力猜密钥的请求会在 20 次失败后被挡 5 分钟。
+// 同样存进程内存（冷启动重置），理由与管理面一致。
+const API_FAIL_MAX = 20;
+const API_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const apiFailures = new Map();
 
 // 审计日志单独占一个键，只保留最近 LOG_MAX 条
 const LOG_KEY = 'log:recent';
@@ -78,16 +87,22 @@ export default {
 // ---------------- 激活 / 校验 ----------------
 
 async function handleActivate(request, env) {
+  const ip = clientIp(request);
+  if (isApiLimited(ip)) {
+    return json({ ok: false, code: 'too_many_attempts', message: '尝试次数过多，请 5 分钟后再试' }, 429);
+  }
   const body = await readJson(request);
   const key = normalizeKey(body.key);
   const device = cleanDevice(body.device);
   const info = cleanInfo(body.info);
   if (!key || !device) {
+    noteApiFailure(ip);
     return json({ ok: false, code: 'bad_request', message: '密钥或设备码格式不对' }, 400);
   }
 
   const rec = await getRecord(env, key);
   if (!rec) {
+    noteApiFailure(ip);
     return json({ ok: false, code: 'invalid_key', message: '这个密钥不存在，请检查是否输错' }, 404);
   }
   if (rec.banned) {
@@ -115,23 +130,31 @@ async function handleActivate(request, env) {
     await putRecord(env, key, rec);
   }
 
-  const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS;
-  const token = await signToken({ k: key, d: device, e: exp }, env.LICENSE_SECRET);
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + TOKEN_TTL_SECONDS;
+  // v2：ECDSA P-256 签名，客户端内置公钥本地验签
+  const token = await signTokenV2({ k: key, d: device, e: exp, i: now }, env);
   return json({ ok: true, key, exp, token });
 }
 
 async function handleVerify(request, env) {
+  const ip = clientIp(request);
+  if (isApiLimited(ip)) {
+    return json({ ok: false, code: 'too_many_attempts', message: '尝试次数过多，请 5 分钟后再试' }, 429);
+  }
   const body = await readJson(request);
   const key = normalizeKey(body.key);
   const device = cleanDevice(body.device);
   const token = typeof body.token === 'string' ? body.token : '';
   const info = cleanInfo(body.info);
   if (!key || !device || !token) {
+    noteApiFailure(ip);
     return json({ ok: false, code: 'bad_request', message: '缺少参数' }, 400);
   }
 
   const rec = await getRecord(env, key);
   if (!rec) {
+    noteApiFailure(ip);
     return json({ ok: false, code: 'invalid_key', message: '这个密钥不存在' }, 404);
   }
   if (rec.banned) {
@@ -141,8 +164,9 @@ async function handleVerify(request, env) {
     return json({ ok: false, code: 'bound_elsewhere', message: '这台设备不是该密钥的绑定设备' }, 409);
   }
 
-  const checked = await verifyToken(token, key, device, env.LICENSE_SECRET);
+  const checked = await verifyToken(token, key, device, env);
   if (!checked.ok) {
+    noteApiFailure(ip);
     return json({ ok: false, code: checked.code, message: checked.message }, 401);
   }
 
@@ -152,13 +176,13 @@ async function handleVerify(request, env) {
     await putRecord(env, key, rec);
   }
 
-  // 剩余有效期不足一半时顺手续期，避免用户每次启动都卡在「即将过期」
+  // 剩余有效期不足一半时顺手续期；老版本 HMAC token 校验通过后直接换成 v2 凭证
   const now = Math.floor(Date.now() / 1000);
   let exp = checked.exp;
   let fresh = null;
-  if (checked.exp - now < TOKEN_TTL_SECONDS / 2) {
+  if (!token.startsWith('v2.') || checked.exp - now < TOKEN_TTL_SECONDS / 2) {
     exp = now + TOKEN_TTL_SECONDS;
-    fresh = await signToken({ k: key, d: device, e: exp }, env.LICENSE_SECRET);
+    fresh = await signTokenV2({ k: key, d: device, e: exp, i: now }, env);
   }
   return json({ ok: true, exp, token: fresh });
 }
@@ -291,6 +315,27 @@ function noteAuthFailure(ip) {
   rec.count++;
 }
 
+function isApiLimited(ip) {
+  const rec = apiFailures.get(ip);
+  if (!rec) return false;
+  if (Date.now() > rec.resetAt) {
+    apiFailures.delete(ip);
+    return false;
+  }
+  return rec.count >= API_FAIL_MAX;
+}
+
+function noteApiFailure(ip) {
+  const now = Date.now();
+  const rec = apiFailures.get(ip);
+  if (!rec || now > rec.resetAt) {
+    if (apiFailures.size > 5000) apiFailures.clear();
+    apiFailures.set(ip, { count: 1, resetAt: now + API_FAIL_WINDOW_MS });
+    return;
+  }
+  rec.count++;
+}
+
 async function appendLog(env, entry) {
   // 审计写入失败不能影响主操作本身
   try {
@@ -359,29 +404,128 @@ function sameInfo(a, b) {
   return JSON.stringify(a || null) === JSON.stringify(b || null);
 }
 
-async function signToken(payload, secret) {
-  requireSecret(secret);
-  const p = base64urlEncode(JSON.stringify(payload));
-  const sig = await hmac(p, secret);
-  return p + '.' + sig;
+// 密钥导入缓存：同一个 Worker isolate 内只导入一次
+const keyMaterialCache = new Map();
+
+function stripPem(text) {
+  return String(text || '')
+    .replace(/-----BEGIN [^-]+-----/g, '')
+    .replace(/-----END [^-]+-----/g, '')
+    .replace(/\s+/g, '');
 }
 
-async function verifyToken(token, key, device, secret) {
-  requireSecret(secret);
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function base64urlToBytes(text) {
+  const b64 = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
+  return base64ToBytes(b64);
+}
+
+async function keyMaterial(env) {
+  const raw = env.LICENSE_PRIVATE_KEY;
+  if (!raw) throw new Error('服务器未配置 LICENSE_PRIVATE_KEY');
+  const cacheKey = String(raw);
+  if (keyMaterialCache.has(cacheKey)) return keyMaterialCache.get(cacheKey);
+  const pending = (async () => {
+    const text = String(raw).trim();
+    const alg = { name: 'ECDSA', namedCurve: 'P-256' };
+    let priv;
+    let jwk;
+    if (text.startsWith('{')) {
+      jwk = JSON.parse(text);
+      priv = await crypto.subtle.importKey('jwk', jwk, alg, true, ['sign']);
+    } else {
+      const der = base64ToBytes(stripPem(text));
+      priv = await crypto.subtle.importKey('pkcs8', der, alg, true, ['sign']);
+      jwk = await crypto.subtle.exportKey('jwk', priv);
+    }
+    const pub = await crypto.subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, ext: true },
+      alg,
+      false,
+      ['verify'],
+    );
+    return { priv, pub };
+  })();
+  if (keyMaterialCache.size > 8) keyMaterialCache.clear();
+  keyMaterialCache.set(cacheKey, pending);
+  return pending;
+}
+
+/** v2 token：v2.<payload_b64url>.<ES256 签名 r||s 的 base64url> */
+async function signTokenV2(payload, env) {
+  const { priv } = await keyMaterial(env);
+  const p = base64urlEncode(JSON.stringify(payload));
+  const input = 'v2.' + p;
+  const sig = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    priv,
+    new TextEncoder().encode(input),
+  );
+  return input + '.' + base64urlFromBytes(new Uint8Array(sig));
+}
+
+async function verifyTokenV2(token, env) {
   const parts = token.split('.');
-  if (parts.length !== 2) return { ok: false, code: 'bad_token', message: '凭证格式不对' };
-  const [p, sig] = parts;
-  const expect = await hmac(p, secret);
-  if (!timingSafeEqual(sig, expect)) {
-    return { ok: false, code: 'bad_token', message: '凭证校验失败' };
+  if (parts.length !== 3 || parts[0] !== 'v2') {
+    return { ok: false, code: 'bad_token', message: '凭证格式不对' };
   }
+  const [, p, sigPart] = parts;
+  let sig;
   let payload;
   try {
+    sig = base64urlToBytes(sigPart);
     payload = JSON.parse(base64urlDecode(p));
   } catch {
     return { ok: false, code: 'bad_token', message: '凭证内容损坏' };
   }
-  if (payload.k !== key || payload.d !== device) {
+  if (sig.length !== 64) {
+    return { ok: false, code: 'bad_token', message: '凭证签名格式不对' };
+  }
+  const { pub } = await keyMaterial(env);
+  const good = await crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    pub,
+    sig,
+    new TextEncoder().encode('v2.' + p),
+  );
+  if (!good) return { ok: false, code: 'bad_token', message: '凭证校验失败' };
+  return { ok: true, payload };
+}
+
+async function verifyToken(token, key, device, env) {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 4096) {
+    return { ok: false, code: 'bad_token', message: '凭证格式不对' };
+  }
+  let payload;
+  if (token.startsWith('v2.')) {
+    const checked = await verifyTokenV2(token, env);
+    if (!checked.ok) return checked;
+    payload = checked.payload;
+  } else {
+    // 兼容旧版 HMAC token（老客户端或升级前签发的凭证）
+    const secret = env.LICENSE_SECRET;
+    requireSecret(secret);
+    const parts = token.split('.');
+    if (parts.length !== 2) return { ok: false, code: 'bad_token', message: '凭证格式不对' };
+    const [p, sig] = parts;
+    const expect = await hmac(p, secret);
+    if (!timingSafeEqual(sig, expect)) {
+      return { ok: false, code: 'bad_token', message: '凭证校验失败' };
+    }
+    try {
+      payload = JSON.parse(base64urlDecode(p));
+    } catch {
+      return { ok: false, code: 'bad_token', message: '凭证内容损坏' };
+    }
+  }
+  if (!payload || payload.k !== key || payload.d !== device) {
     return { ok: false, code: 'bad_token', message: '凭证与这台设备不匹配' };
   }
   if (typeof payload.e !== 'number' || payload.e < Math.floor(Date.now() / 1000)) {
@@ -446,7 +590,10 @@ async function putRecord(env, key, rec) {
 
 async function readJson(request) {
   try {
-    return await request.json();
+    // 防渗透：请求体上限 4 KB，超限按空对象处理（后续参数校验会直接拒绝）
+    const text = await request.text();
+    if (text.length > 4096) return {};
+    return JSON.parse(text);
   } catch {
     return {};
   }
@@ -476,7 +623,13 @@ function corsHeaders() {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...corsHeaders() },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      // 防渗透：授权响应禁止任何中间层缓存
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      ...corsHeaders(),
+    },
   });
 }
 

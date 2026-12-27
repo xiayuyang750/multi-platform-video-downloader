@@ -4,6 +4,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- v2.2.2：下载保活前台服务（切页签 / 退后台继续下载） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 应用内下载新版本 APK 后调起系统安装器所需；真正安装时系统仍会再确认一次 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -40,7 +45,8 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Ytdlp"
         android:requestLegacyExternalStorage="true"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false">
 
         <activity
             android:name=".MainActivity"
@@ -78,7 +84,7 @@
              看到日志，按钮还得用户自己点，不构成实际风险。 -->
         <activity
             android:name=".ProbeActivity"
-            android:exported="true"
+            android:exported="false"
             android:label="引擎自检" />
 
         <!-- 抖音的浏览器模式解析页：单独开一个 Activity 是因为 WebView 需要一个
@@ -123,6 +129,12 @@
             android:exported="false"
             android:label="实况诊断"
             android:theme="@style/Theme.Ytdlp" />
+
+        <!-- 下载保活：有下载任务时挂前台通知 + 持唤醒锁，避免退后台/息屏被冻结 -->
+        <service
+            android:name=".DownloadKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- 应用内更新：把下载到 cache/updates 的 APK 以 content:// 交给系统安装器 -->
         <provider

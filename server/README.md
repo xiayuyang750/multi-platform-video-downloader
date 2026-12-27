@@ -60,10 +60,11 @@ App 保存 token；之后每次启动静默调 /api/verify 续期
 
 | 名称 | 类型 | 值 |
 |---|---|---|
-| `LICENSE_SECRET` | Secret | 一串足够长的随机字符，例如 40 位以上乱码 |
+| `LICENSE_PRIVATE_KEY` | Secret | ECDSA P-256 私钥（PKCS#8 PEM，即 `server/license_private_key.pem` 完整内容；v2 token 签发用，**勿入仓库/勿发给任何客户端**） |
+| `LICENSE_SECRET` | Secret | 旧版 HMAC 校验密钥，沿用原值（仅用于兼容旧版客户端/旧凭证） |
 | `ADMIN_TOKEN` | Secret | 你自己定的管理口令，登录管理页要用 |
 
-`LICENSE_SECRET` 一旦换掉，所有已签发的 token 会立即失效（用户可以重新激活，不影响绑定关系）。
+`LICENSE_SECRET` 一旦换掉，旧版 HMAC 凭证会立即失效（v2 凭证由 `LICENSE_PRIVATE_KEY` 签发，不受影响）。
 
 ### 6. 记下地址
 

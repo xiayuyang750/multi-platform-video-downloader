@@ -99,6 +99,12 @@ object Engine {
             val message: String,
             val needWebview: Boolean = false,
             val webviewKind: String = "",
+            /** 失败的 Cookie 归属平台 key（tiktok / instagram / x / youtube），空串表示与 Cookie 无关 */
+            val cookiePlatform: String = "",
+            /** 已导入 Cookie 但登录态失效（解析失败返回 cookie_invalid） */
+            val cookieInvalid: Boolean = false,
+            /** 该平台需要 Cookie 但还没导入/文件丢失（cookie_missing） */
+            val cookieMissing: Boolean = false,
         ) : ParseResult
     }
 
@@ -110,6 +116,9 @@ object Engine {
                 message = obj.optString("error").ifBlank { "解析失败" },
                 needWebview = obj.optBoolean("need_webview"),
                 webviewKind = obj.optString("webview_kind"),
+                cookiePlatform = obj.optString("cookie_platform"),
+                cookieInvalid = obj.optBoolean("cookie_invalid"),
+                cookieMissing = obj.optBoolean("cookie_missing"),
             )
         }
         return ParseResult.Ok(Video.fromParseResult(obj))
@@ -246,8 +255,9 @@ object Engine {
         return if (obj.optBoolean("ok")) null else obj.optString("error")
     }
 
-    fun setCookiesFile(context: Context, path: String) {
-        module(context).callAttr("set_cookies_file", path)
+    /** 分平台 Cookie 映射（JSON：{"tiktok": "/path", ...}），由 CookieStore 维护。 */
+    fun setCookieFiles(context: Context, json: String) {
+        module(context).callAttr("set_cookie_files", json)
     }
 
     /** 设置「下载完成时自动改写 MD5」，返回最新设置。 */

@@ -72,6 +72,10 @@ class DouyinActivity : Activity() {
      */
     private var web: WebView? = null
 
+    /** 最近一次 onPageStarted 的地址；JS 桥在后台线程回调时用它做来源校验。 */
+    @Volatile
+    private var currentUrl: String = ""
+
     /** 待解析的分享链接。桥方法在别的线程上也要用它，所以存成字段而不是局部变量。 */
     private var shareUrl = ""
 
@@ -104,9 +108,14 @@ class DouyinActivity : Activity() {
             return
         }
 
+        // v2.2.2 防渗透：远端页面 + JS 桥的组合必须收紧 WebView 能力
+        WebView.setWebContentsDebuggingEnabled(false)
         val view = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            // 禁止读取本地文件 / content://（页面不可信，防任意文件读取）
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             // 关键：必须用**桌面版** UA。
             // 实测用移动版 UA 时，v.douyin.com 会跳到 iesdouyin.com/share/video/xxx
             // 这种分享页，数据是服务端直出在 HTML 里的，全程不请求 aweme/detail ——
@@ -141,6 +150,7 @@ class DouyinActivity : Activity() {
                  */
                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    currentUrl = url
                     Log.i(TAG, "page started: $url")
                     // 作品已不存在时，抖音不是回错误页，而是把请求**重定向到精选推荐流**，
                     // 地址上带着 `previous_page=web_video_404_link` 这个标记
@@ -149,6 +159,31 @@ class DouyinActivity : Activity() {
                     if (url.contains("web_video_404_link")) {
                         Log.i(TAG, "video 404, abort early")
                         deliver(null, "这条作品已被作者删除，或已设为私密作品。")
+                        return
+                    }
+                    // 非作品页面（作者主页 / 直播 / 合集 / 搜索话题 / 首页等）：不是网络问题，
+                    // 也不是作品页，等下去必然超时（短链展开后落到这些页面也会命中这里）。
+                    val pageUri = Uri.parse(url)
+                    val pagePath = pageUri.path.orEmpty()
+                    val pageHost = pageUri.host.orEmpty()
+                    val nonWork = when {
+                        pageHost == "live.douyin.com" || pagePath.startsWith("/live") ->
+                            "这是抖音直播链接，当前不支持直播解析。请换成已发布的作品链接。"
+                        (pagePath.contains("/user/") || pagePath.contains("/share/user/")) &&
+                            !pagePath.contains("/video/") && !pagePath.contains("/note/") ->
+                            "这是抖音作者主页链接，当前只支持单条作品。请点开具体作品后复制链接。"
+                        pagePath.startsWith("/collection") || pagePath.startsWith("/channel/") ->
+                            "这是抖音合集链接，当前只支持单条作品。请点开其中一条作品复制链接。"
+                        pagePath.startsWith("/search") || pagePath.startsWith("/hashtag") ->
+                            "这是抖音搜索 / 话题页链接，不是单条作品。请点开具体作品后复制链接。"
+                        pagePath.isEmpty() || pagePath == "/" ||
+                            pagePath.startsWith("/discover") || pagePath.startsWith("/hot") ->
+                            "这是抖音的非作品页面链接，当前只支持单条作品。请点开具体作品后复制链接。"
+                        else -> null
+                    }
+                    if (nonWork != null) {
+                        Log.i(TAG, "non-work page, abort early: $url")
+                        deliver(null, nonWork)
                         return
                     }
                     // 短链跳转后的地址里就带着作品编号（实测 v.douyin.com 会 302 到
@@ -394,8 +429,19 @@ class DouyinActivity : Activity() {
          * 加它是为了回答「钩子到底有没有装上、页面的详情请求走不走 XHR」——
          * 只靠「没收到详情响应」分不清是钩子没生效还是页面根本没发这个请求。
          */
+        /**
+         * v2.2.2 防渗透：JS 桥只接受抖音域内页面发来的调用。
+         * 页面被劫持 / 跳到外部站点时，外部页面不能借桥把伪造数据塞进解析流程。
+         */
+        private fun fromDouyinPage(): Boolean {
+            val host = runCatching { Uri.parse(currentUrl).host.orEmpty().lowercase() }
+                .getOrDefault("")
+            return host.endsWith("douyin.com") || host.endsWith("iesdouyin.com")
+        }
+
         @JavascriptInterface
         fun onHookSeen(url: String) {
+            if (!fromDouyinPage()) return
             // 只记抖音的业务接口：页面的埋点、扩展图标、静态资源占绝大多数，
             // 全记下来会把日志冲满，反而看不到真正想看的请求。
             if (!url.contains("/aweme/")) return
@@ -405,6 +451,7 @@ class DouyinActivity : Activity() {
         @JavascriptInterface
         fun onHookResponse(url: String, body: String) {
             if (delivered) return
+            if (!fromDouyinPage()) return
             if (!url.contains(DouyinParser.DETAIL_API)) return
             Log.i(TAG, "hook detail: len=${body.length} url=${url.take(120)}")
             // 空响应体是抖音对可疑环境的既有行为（历史实测），直接放弃这一份

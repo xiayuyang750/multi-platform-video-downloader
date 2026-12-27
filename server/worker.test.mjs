@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac, generateKeyPairSync, verify as cryptoVerify } from 'node:crypto';
 import worker from './worker.js';
+
+// 测试用 P-256 密钥对：私钥交给 Worker 签发，公钥用来校验签出的 v2 token
+const testPair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+const TEST_PRIVATE_PEM = testPair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 
 /** 内存版 KV，接口与 Cloudflare KV 保持一致（只实现用到的几个方法）。 */
 function makeEnv() {
@@ -21,6 +26,7 @@ function makeEnv() {
         };
       },
     },
+    LICENSE_PRIVATE_KEY: TEST_PRIVATE_PEM,
     LICENSE_SECRET: 'test-secret',
     ADMIN_TOKEN: 'test-admin',
     __store: store,
@@ -88,8 +94,65 @@ test('首次激活成功并返回 token', async () => {
   );
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.ok(body.token && body.token.includes('.'), 'token 应该是 payload.sig 形式');
+  const parts = String(body.token || '').split('.');
+  assert.equal(parts.length, 3, 'v2 token 应该是 v2.payload.sig 三段');
+  assert.equal(parts[0], 'v2');
+  const sigOk = cryptoVerify(
+    'sha256',
+    Buffer.from(`v2.${parts[1]}`),
+    { key: testPair.publicKey, dsaEncoding: 'ieee-p1363' },
+    Buffer.from(parts[2], 'base64url'),
+  );
+  assert.ok(sigOk, 'token 必须能用对应公钥验签');
   assert.ok(body.exp > Date.now() / 1000, 'exp 必须是未来时间');
+});
+
+test('verify 能通过服务端 v2 签名 token 校验', async () => {
+  const env = makeEnv();
+  const [key] = await newKey(env);
+  const act = await (await call(env, '/api/activate', { method: 'POST', body: { key, device: 'dev-a' } })).json();
+  const good = await json(
+    await call(env, '/api/verify', { method: 'POST', body: { key, device: 'dev-a', token: act.token } }),
+  );
+  assert.equal(good.body.ok, true);
+  assert.equal(good.body.token, null, '不临近过期的 v2 token 不需要续签');
+});
+
+test('旧版 HMAC token 仍能校验，并换发 v2 token', async () => {
+  const env = makeEnv();
+  const [key] = await newKey(env);
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const payload = b64url(JSON.stringify({ k: key, d: 'dev-a', e: exp }));
+  const legacy = `${payload}.${await hmac(payload, env.LICENSE_SECRET)}`;
+  const res = await json(
+    await call(env, '/api/verify', { method: 'POST', body: { key, device: 'dev-a', token: legacy } }),
+  );
+  assert.equal(res.body.ok, true);
+  assert.ok(String(res.body.token || '').startsWith('v2.'), '校验后必须换发 v2 token');
+  const fresh = res.body.token.split('.');
+  const sigOk = cryptoVerify(
+    'sha256',
+    Buffer.from(`v2.${fresh[1]}`),
+    { key: testPair.publicKey, dsaEncoding: 'ieee-p1363' },
+    Buffer.from(fresh[2], 'base64url'),
+  );
+  assert.ok(sigOk);
+});
+
+test('其它密钥签出的伪造 token 校验失败', async () => {
+  const env = makeEnv();
+  const [key] = await newKey(env);
+  const other = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const payload = b64url(JSON.stringify({ k: key, d: 'dev-a', e: Math.floor(Date.now() / 1000) + 3600 }));
+  const { createSign } = await import('node:crypto');
+  const signer = createSign('sha256');
+  signer.update(`v2.${payload}`);
+  const sig = signer.sign({ key: other.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  const { body } = await json(
+    await call(env, '/api/verify', { method: 'POST', body: { key, device: 'dev-a', token: `v2.${payload}.${sig}` } }),
+  );
+  assert.equal(body.ok, false);
+  assert.equal(body.code, 'bad_token');
 });
 
 test('同一台设备重复激活仍然成功', async () => {

@@ -110,18 +110,31 @@ object UpdateChecker {
 
         if (compareVersions(latest, mine) <= 0) return Result.UpToDate
 
-        // 优先给 apk 直链；没有附件的 release 就退回 release 页面
+        // 优先给 apk 直链；没有附件的 release 就退回 release 页面。
+        // v2.2.2：release 同时挂 arm64 主包与 armv7 32 位兼容包，按设备首选 ABI 挑：
+        // 64 位设备拿不带 32 位标记的包，纯 32 位设备拿名字里带 armv7/armeabi/32 的包。
         var downloadUrl = body.optString("html_url")
         var apkUrl = ""
         val assets = body.optJSONArray("assets")
         if (assets != null) {
+            val prefer32 = android.os.Build.SUPPORTED_ABIS
+                .none { it.equals("arm64-v8a", ignoreCase = true) }
+            var fallback = ""
             for (i in 0 until assets.length()) {
                 val a = assets.optJSONObject(i) ?: continue
-                if (a.optString("name").endsWith(".apk", ignoreCase = true)) {
-                    apkUrl = a.optString("browser_download_url")
+                val name = a.optString("name")
+                if (!name.endsWith(".apk", ignoreCase = true)) continue
+                val url = a.optString("browser_download_url")
+                if (fallback.isBlank()) fallback = url
+                val is32 = name.contains("armv7", ignoreCase = true) ||
+                    name.contains("armeabi", ignoreCase = true) ||
+                    name.contains("32位") || name.contains("-32")
+                if (is32 == prefer32) {
+                    apkUrl = url
                     break
                 }
             }
+            if (apkUrl.isBlank()) apkUrl = fallback
         }
         if (apkUrl.isNotBlank()) downloadUrl = apkUrl
 

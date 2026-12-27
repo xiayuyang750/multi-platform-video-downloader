@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.2.2 防渗透：默认禁止明文 HTTP（防中间人替换/注入），仅信任系统 CA。
+     授权接口、更新检查、各平台页面/资源均为 HTTPS；若个别 CDN 只有 HTTP，
+     会在下载时明确报错而不是静默走明文。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

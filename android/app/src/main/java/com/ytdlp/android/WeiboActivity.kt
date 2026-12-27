@@ -57,9 +57,13 @@ class WeiboActivity : Activity() {
             return
         }
 
+        // v2.2.2 防渗透：收紧 WebView 能力（禁止访问本地文件与调试）
+        WebView.setWebContentsDebuggingEnabled(false)
         val view = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.userAgentString = MOBILE_UA
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true

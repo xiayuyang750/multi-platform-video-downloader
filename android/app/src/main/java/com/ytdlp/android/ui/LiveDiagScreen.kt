@@ -509,10 +509,18 @@ private fun generateSamples(ctx: Context): DiagGeneration {
         val prefix = "$DIAG_PREFIX${runId}_"
         val out = mutableListOf<DiagSample>()
 
+        // v2.2.2：给每个诊断媒体项写入递减的拍摄时间（A 最新 → E 最旧），
+        // 让「最新在前」的系统相册按 A 图、A 视频、B 图、B 视频…D、E 的固定
+        // 顺序展示。此前 datetaken 全为 null、写入都在同一秒，相册并列排序
+        // 不稳定，看起来就像写入顺序乱了。
+        val baseTakenMs = System.currentTimeMillis() - 20_000L
+        var takenSeq = 0
+        fun nextTakenMs(): Long = baseTakenMs - (takenSeq++) * 1000L
+
         // A. 纯同名双文件，不写任何厂商字段
         out += runCatching {
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.jpg", "image/jpeg", baseJpg)
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.mp4", "video/mp4", baseMp4)
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.jpg", "image/jpeg", baseJpg, nextTakenMs())
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.mp4", "video/mp4", baseMp4, nextTakenMs())
             DiagSample(
                 "A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段",
                 listOf("${prefix}A_pair.jpg", "${prefix}A_pair.mp4"), listOf(img, vid), "已写入相册",
@@ -522,8 +530,8 @@ private fun generateSamples(ctx: Context): DiagGeneration {
         // B. 同名双文件 + 尝试写 live_photo 字段
         out += runCatching {
             val stamp = liveStamp(1)
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.jpg", "image/jpeg", baseJpg)
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.mp4", "video/mp4", baseMp4)
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.jpg", "image/jpeg", baseJpg, nextTakenMs())
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.mp4", "video/mp4", baseMp4, nextTakenMs())
             val r1 = trySetLivePhoto(ctx, img, stamp)
             val r2 = trySetLivePhoto(ctx, vid, stamp)
             DiagSample(
@@ -539,8 +547,8 @@ private fun generateSamples(ctx: Context): DiagGeneration {
             val cJpg = File(work, "C_vivo.jpg")
             baseJpg.copyTo(cJpg, overwrite = true)
             LivePhotoSynth.appendVivoTail(cJpg, stamp)
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.jpg", "image/jpeg", cJpg)
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.mp4", "video/mp4", baseMp4)
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.jpg", "image/jpeg", cJpg, nextTakenMs())
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.mp4", "video/mp4", baseMp4, nextTakenMs())
             val r1 = trySetLivePhoto(ctx, img, stamp)
             val r2 = trySetLivePhoto(ctx, vid, stamp)
             DiagSample(
@@ -554,7 +562,7 @@ private fun generateSamples(ctx: Context): DiagGeneration {
         out += runCatching {
             val dFile = File(work, "D_motion.jpg")
             LivePhotoSynth.embed(baseJpg, baseMp4, dFile)
-            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}D_motion.jpg", "image/jpeg", dFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}D_motion.jpg", "image/jpeg", dFile, nextTakenMs())
             DiagSample(
                 "D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）",
                 listOf("${prefix}D_motion.jpg"), listOf(uri), "已写入相册（单文件）",
@@ -565,7 +573,7 @@ private fun generateSamples(ctx: Context): DiagGeneration {
         out += runCatching {
             val eFile = File(work, "E_oppo.jpg")
             LivePhotoSynth.embedOppo(baseJpg, baseMp4, eFile)
-            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}E_oppo.jpg", "image/jpeg", eFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}E_oppo.jpg", "image/jpeg", eFile, nextTakenMs())
             DiagSample(
                 "E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）",
                 listOf("${prefix}E_oppo.jpg"), listOf(uri), "已写入相册（单文件）",
@@ -596,12 +604,16 @@ private fun copyAsset(ctx: Context, path: String, dst: File) {
 
 private fun insertMedia(
     ctx: Context, collection: Uri, displayName: String, mime: String, src: File,
+    takenAtMs: Long,
 ): Uri {
     val resolver = ctx.contentResolver
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
         put(MediaStore.MediaColumns.MIME_TYPE, mime)
         put(MediaStore.MediaColumns.RELATIVE_PATH, ALBUM_REL)
+        // 固定写入拍摄时间（毫秒）与修改时间（秒），相册排序才有稳定依据
+        put("datetaken", takenAtMs)
+        put(MediaStore.MediaColumns.DATE_MODIFIED, takenAtMs / 1000L)
         put(MediaStore.MediaColumns.IS_PENDING, 1)
     }
     val uri = resolver.insert(collection, values) ?: throw IOException("媒体库插入失败：$displayName")
