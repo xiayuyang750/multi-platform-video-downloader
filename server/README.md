@@ -54,7 +54,7 @@ App 保存 token；之后每次启动静默调 /api/verify 续期
 - Variable name：`LICENSES`（必须一字不差）
 - KV namespace：选刚才创建的 `LICENSES`
 
-### 5. 配置两个密文变量
+### 5. 配置三个密文变量
 
 同一个 **Settings** 页 → **Variables and Secrets** → **Add**：
 
@@ -66,6 +66,8 @@ App 保存 token；之后每次启动静默调 /api/verify 续期
 
 `LICENSE_SECRET` 一旦换掉，旧版 HMAC 凭证会立即失效（v2 凭证由 `LICENSE_PRIVATE_KEY` 签发，不受影响）。
 
+若缺少 `LICENSE_PRIVATE_KEY`，激活与校验会直接返回 500「服务器出错：服务器未配置 LICENSE_PRIVATE_KEY」——到「Variables and Secrets」补配 Secret 并部署即可，不需要改代码。
+
 ### 6. 记下地址
 
 Worker 的地址形如：
@@ -74,7 +76,7 @@ Worker 的地址形如：
 https://watermark-license.你的子域.workers.dev
 ```
 
-打开 `https://.../admin`，输入 `ADMIN_TOKEN`，就能生成密钥、搜索/筛选、看绑定情况、停用、解绑、导出 CSV。
+打开 `https://.../admin`，输入 `ADMIN_TOKEN`，就能生成密钥、搜索/筛选、看绑定情况与设备信息、停用、解绑、删除、导出 CSV。
 
 ### 7. 让 App 指到这个地址
 
@@ -133,19 +135,20 @@ gradle ... "-PlicenseBaseUrl=http://&lt;电脑局域网IP&gt;:8787"
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/api/activate` | `{ key, device, info? }` → 绑定并返回 token |
-| POST | `/api/verify` | `{ key, device, token, info? }` → 校验，必要时续期并补全设备信息 |
+| POST | `/api/verify` | `{ key, device, token, info? }` → 校验，必要时续期并同步设备信息（系统 / APP 版本变化时更新） |
 | GET | `/api/health` | 服务是否活着 |
 | POST | `/admin/api/keys` | 生成密钥，`{ count, note }`，`count` 最多 20（管理页会自动分批） |
 | GET | `/admin/api/keys?limit=50&cursor=…` | 分页列出密钥与绑定状态，管理页会自动翻页取全 |
-| GET | `/admin/api/logs` | 最近 200 条生成 / 停用 / 解绑 / 备注记录 |
+| GET | `/admin/api/logs` | 最近 200 条生成 / 停用 / 解绑 / 删除 / 备注记录 |
 | POST | `/admin/api/note` | 修改备注，`{ key, note }` |
 | POST | `/admin/api/revoke` | `{ key, banned }` 停用 / 恢复 |
 | POST | `/admin/api/unbind` | `{ key }` 解绑设备 |
+| POST | `/admin/api/delete` | `{ key }` 删除密钥：仅未绑定 / 已解绑（`device` 为空）可删；已绑定返回 409 `still_bound` |
 | GET | `/admin` | 管理页面 |
 
 管理接口统一用 `Authorization: Bearer <ADMIN_TOKEN>`。
 
-管理面另有几条防护：管理接口不开放 CORS、口令采用定长比较、同一 IP 连续 8 次口令错误会锁定 5 分钟、管理页带 CSP 与 `no-store`，生成 / 停用 / 解绑都会写入审计日志。
+管理面另有几条防护：管理接口不开放 CORS、口令采用定长比较、同一 IP 连续 8 次口令错误会锁定 5 分钟、管理页带 CSP 与 `no-store`，生成 / 停用 / 解绑 / 删除都会写入审计日志。删除密钥不可恢复，管理页只对未绑定 / 已解绑（未使用）的行展示「删除」按钮并弹确认框。
 
 ---
 
@@ -164,4 +167,4 @@ gradle ... "-PlicenseBaseUrl=http://&lt;电脑局域网IP&gt;:8787"
 node --test server/worker.test.mjs
 ```
 
-覆盖：密钥格式、首次激活、同机重激活、换机拒绝、token 篡改、token 过期、停用、解绑、管理接口鉴权、列表查询。
+覆盖：密钥格式、首次激活、同机重激活、换机拒绝、token 篡改、token 过期、停用、解绑、删除（未绑定可删 / 已绑定拒绝 / 解绑后可删）、设备信息白名单与版本更新、管理接口鉴权、列表查询。

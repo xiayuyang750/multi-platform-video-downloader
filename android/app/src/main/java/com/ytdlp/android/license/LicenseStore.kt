@@ -115,6 +115,13 @@ class LicenseStore(context: Context) {
         if (next != st.used) saveTrial(st.copy(used = next))
     }
 
+    /** 最近一次设备信息上报成功的日期（yyyy-MM-dd），用于「每日首次联网上报」。 */
+    fun lastDeviceReportDay(): String = secure.read(KEY_REPORT_DAY).orEmpty()
+
+    fun markDeviceReported() {
+        secure.write(KEY_REPORT_DAY, LocalDate.now().toString())
+    }
+
     fun clearAll() {
         synchronized(this) {
             licCache = LicenseState("", "", 0L)
@@ -246,6 +253,7 @@ class LicenseStore(context: Context) {
 
         private const val KEY_STATE = "state"
         private const val KEY_TRIAL_STATE = "trial"
+        private const val KEY_REPORT_DAY = "report_day"
 
         private const val LEGACY_KEY = "license_key"
         private const val LEGACY_TOKEN = "license_token"

@@ -128,7 +128,11 @@ fun MainScreen(vm: AppViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) vm.refreshStoragePermission()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshStoragePermission()
+                // 跨天后回到前台补一次设备信息上报（当天已报过会直接跳过）
+                vm.reportDeviceInfoIfDue()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }

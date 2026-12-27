@@ -123,10 +123,14 @@ async function handleActivate(request, env) {
   if (!rec.device) {
     rec.device = device;
     rec.at = Date.now();
-    if (info) rec.info = info;
+    if (info) {
+      rec.info = info;
+      rec.infoAt = Date.now();
+    }
     await putRecord(env, key, rec);
   } else if (info && !sameInfo(info, rec.info)) {
     rec.info = info;
+    rec.infoAt = Date.now();
     await putRecord(env, key, rec);
   }
 
@@ -170,9 +174,11 @@ async function handleVerify(request, env) {
     return json({ ok: false, code: checked.code, message: checked.message }, 401);
   }
 
-  // 老用户升到新版 App 后，靠这次校验把设备信息补上；只在内容变化时写一次
+  // 连接外网 / 每日首次联网时客户端会在校验里上报设备信息：
+  // 老用户升到新版 App 时补全，系统或 App 版本升级后同步更新；只在内容变化时写一次，省 KV 写入
   if (info && !sameInfo(info, rec.info)) {
     rec.info = info;
+    rec.infoAt = Date.now();
     await putRecord(env, key, rec);
   }
 
@@ -264,6 +270,24 @@ async function handleAdmin(request, env, url) {
     rec.at = 0;
     await putRecord(env, key, rec);
     await appendLog(env, { at: Date.now(), action: 'unbind', key, ip });
+    return json({ ok: true, key });
+  }
+
+  if (url.pathname === '/admin/api/delete' && request.method === 'POST') {
+    const body = await readJson(request);
+    const key = normalizeKey(body.key);
+    if (!key) return json({ ok: false, code: 'bad_request', message: '密钥格式不对' }, 400);
+    const rec = await getRecord(env, key);
+    if (!rec) return json({ ok: false, code: 'invalid_key', message: '没有这个密钥' }, 404);
+    // 只有未绑定或已解绑（device 为空）的密钥才允许删除，已绑定设备必须先解绑
+    if (rec.device) {
+      return json(
+        { ok: false, code: 'still_bound', message: '该密钥仍绑定设备，请先解绑后再删除' },
+        409,
+      );
+    }
+    await env.LICENSES.delete('key:' + key);
+    await appendLog(env, { at: Date.now(), action: 'delete', key, ip });
     return json({ ok: true, key });
   }
 
@@ -979,7 +1003,7 @@ const ADMIN_PAGE = `<!doctype html>
     <div class="card-head table-head">
       <div>
         <h2>最近操作</h2>
-        <p class="card-desc">生成、停用、解绑的记录，保留最近 200 条</p>
+        <p class="card-desc">生成、停用、解绑、删除的记录，保留最近 200 条</p>
       </div>
       <button class="btn btn-sm" id="reloadLogs">刷新</button>
     </div>
@@ -1240,6 +1264,10 @@ function render() {
       ? '<button class="btn btn-sm" data-act="unban" data-key="' + key + '">恢复</button>'
       : '<button class="btn btn-sm btn-danger" data-act="revoke" data-key="' + key + '">停用</button>'
         + (it.device ? '<button class="btn btn-sm" data-act="unbind" data-key="' + key + '">解绑</button>' : '');
+    // 删除只对未绑定 / 已解绑的密钥开放；绑定中的必须先在操作里解绑
+    if (!it.device) {
+      actions += '<button class="btn btn-sm btn-danger" data-act="delete" data-key="' + key + '">删除</button>';
+    }
     return '<tr>'
       + '<td><div class="key-cell"><code>' + key + '</code>'
       + '<button class="icon-btn" data-copy="' + key + '" title="复制密钥" aria-label="复制密钥">'
@@ -1388,6 +1416,7 @@ function actionLabel(e) {
   if (e.action === 'revoke') return '停用 ' + e.key;
   if (e.action === 'unban') return '恢复 ' + e.key;
   if (e.action === 'unbind') return '解绑 ' + e.key;
+  if (e.action === 'delete') return '删除 ' + e.key;
   if (e.action === 'note') return '修改备注 ' + e.key;
   return e.action;
 }
@@ -1455,11 +1484,16 @@ $('list').onclick = function (e) {
   var act = btn.getAttribute('data-act');
 
   if (act === 'unbind' && !confirm('解绑后这台设备会掉线，确定要解绑吗？')) return;
+  if (act === 'delete' && !confirm('删除后该密钥将永久移除且无法恢复，确定要删除吗？')) return;
 
-  var path = act === 'unbind' ? '/admin/api/unbind' : '/admin/api/revoke';
-  var body = act === 'unbind' ? { key: key } : { key: key, banned: act === 'revoke' };
+  var path = act === 'unbind'
+    ? '/admin/api/unbind'
+    : (act === 'delete' ? '/admin/api/delete' : '/admin/api/revoke');
+  var body = (act === 'unbind' || act === 'delete')
+    ? { key: key }
+    : { key: key, banned: act === 'revoke' };
   api(path, { method: 'POST', body: body }).then(function () {
-    toast(act === 'unbind' ? '已解绑' : (act === 'revoke' ? '已停用' : '已恢复'));
+    toast(act === 'unbind' ? '已解绑' : (act === 'delete' ? '已删除' : (act === 'revoke' ? '已停用' : '已恢复')));
     return loadAll().then(loadLogs);
   }).catch(function (err) {
     toast(err.message, true);

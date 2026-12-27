@@ -9,6 +9,9 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -51,6 +54,8 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -411,6 +416,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshStoragePermission()
         startPollingDownload()
         verifyLicenseInBackground()
+        startDeviceInfoReporting()
     }
 
     // ---- 输入 ----
@@ -1810,6 +1816,92 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile
     private var licenseVerifying = false
 
+    /** 设备信息联网上报的回调与节流时间（联网瞬间 onAvailable / onCapabilitiesChanged 会连着回调）。 */
+    private var deviceReportCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastNetworkReportAt = 0L
+
+    /**
+     * 设备信息自动上报（v2.2.2 后台增强）：
+     *  - 设备连上外网（首次联网、切换 Wi-Fi / 移动网络）时自动上报一次；
+     *  - 每日首次连接外网（跨天后第一次联网 / 回到前台）再上报一次。
+     *
+     * 上报直接复用 /api/verify（已激活用户）或 /api/activate（校验失效时自动重激活），
+     * 请求里带最新设备信息，服务端按内容比对写回，所以系统升级或 App 升级后的
+     * Android / SDK / APP 版本号会在下一次联网时同步到管理后台。
+     */
+    private fun startDeviceInfoReporting() {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                reportDeviceInfoOnNetwork(network)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                ) {
+                    reportDeviceInfoOnNetwork(network)
+                }
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(cb) }.onSuccess { deviceReportCallback = cb }
+
+        // 跨天时如果设备一直连着网、没有重新联网事件，也在零点后补一次当日首报
+        viewModelScope.launch {
+            while (isActive) {
+                val now = Calendar.getInstance()
+                val next = (now.clone() as Calendar).apply {
+                    add(Calendar.DAY_OF_YEAR, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 5)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                delay((next.timeInMillis - now.timeInMillis).coerceAtLeast(1000L))
+                reportDeviceInfoIfDue()
+            }
+        }
+    }
+
+    private fun isNetworkValidated(): Boolean {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun reportDeviceInfoOnNetwork(network: Network) {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val caps = cm.getNetworkCapabilities(network) ?: return
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        ) return
+        val now = System.currentTimeMillis()
+        if (now - lastNetworkReportAt < 3_000L) return
+        lastNetworkReportAt = now
+        verifyLicenseInBackground()
+    }
+
+    /** 每日首次联网上报：当天还没成功上报过、且当前有可用外网时才发起。 */
+    fun reportDeviceInfoIfDue() {
+        if (!licenseStore.hasCredential) return
+        if (licenseStore.lastDeviceReportDay() == LocalDate.now().toString()) return
+        if (!isNetworkValidated()) return
+        verifyLicenseInBackground()
+    }
+
+    override fun onCleared() {
+        deviceReportCallback?.let { cb ->
+            runCatching {
+                (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(cb)
+            }
+        }
+        deviceReportCallback = null
+        super.onCleared()
+    }
+
     private fun verifyLicenseInBackground() {
         val key = licenseStore.key
         val token = licenseStore.token
@@ -1825,6 +1917,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                 checked.onSuccess { res ->
                     applyActivated(res.key, res.token.ifBlank { token }, res.exp)
+                    licenseStore.markDeviceReported()
                 }
 
                 val fatal = (checked.exceptionOrNull() as? LicenseApi.LicenseException)?.fatal == true
@@ -1836,6 +1929,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 retry.fold(
                     onSuccess = { res ->
                         applyActivated(res.key, res.token, res.exp)
+                        licenseStore.markDeviceReported()
                     },
                     onFailure = { e ->
                         licenseStore.clearToken()
@@ -1906,6 +2000,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 onSuccess = { res ->
                     licenseStore.save(res.key, res.token, res.exp)
                     if (licenseStore.activated) {
+                        licenseStore.markDeviceReported()
                         LicenseUi(
                             activated = true,
                             trialLeft = licenseStore.trialLeft,

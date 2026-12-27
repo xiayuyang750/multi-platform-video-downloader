@@ -431,6 +431,109 @@ test('未知路径返回 404', async () => {
   assert.equal(status, 404);
 });
 
+// ---- 删除密钥（仅未绑定 / 已解绑可删） ----
+
+test('已绑定设备的密钥拒绝删除，解绑后可以删除', async () => {
+  const env = makeEnv();
+  const headers = { authorization: 'Bearer test-admin' };
+  const [key] = await newKey(env);
+  await call(env, '/api/activate', { method: 'POST', body: { key, device: 'dev-a' } });
+
+  const denied = await json(await call(env, '/admin/api/delete', { method: 'POST', headers, body: { key } }));
+  assert.equal(denied.status, 409);
+  assert.equal(denied.body.ok, false);
+  assert.equal(denied.body.code, 'still_bound');
+  assert.equal(await env.LICENSES.get('key:' + key) !== null, true, '被拒绝时记录必须还在');
+
+  await call(env, '/admin/api/unbind', { method: 'POST', headers, body: { key } });
+  const deleted = await json(await call(env, '/admin/api/delete', { method: 'POST', headers, body: { key } }));
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.ok, true);
+  assert.equal(await env.LICENSES.get('key:' + key), null, '删除后 KV 记录必须移除');
+
+  const list = await json(await call(env, '/admin/api/keys', { headers }));
+  assert.equal(list.body.items.find((it) => it.key === key), undefined);
+  const again = await json(await call(env, '/api/activate', { method: 'POST', body: { key, device: 'dev-a' } }));
+  assert.equal(again.body.code, 'invalid_key');
+});
+
+test('未绑定的密钥可以直接删除，并写入审计日志', async () => {
+  const env = makeEnv();
+  const headers = { authorization: 'Bearer test-admin' };
+  const [key] = await newKey(env);
+
+  const deleted = await json(await call(env, '/admin/api/delete', { method: 'POST', headers, body: { key } }));
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.ok, true);
+  assert.equal(await env.LICENSES.get('key:' + key), null);
+
+  const logs = await json(await call(env, '/admin/api/logs', { headers }));
+  assert.equal(logs.body.items[0].action, 'delete');
+  assert.equal(logs.body.items[0].key, key);
+});
+
+test('删除不存在的密钥返回 404，格式不对返回 400', async () => {
+  const env = makeEnv();
+  const headers = { authorization: 'Bearer test-admin' };
+  const missing = await json(
+    await call(env, '/admin/api/delete', { method: 'POST', headers, body: { key: 'WM-0000-0000-0000' } }),
+  );
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.code, 'invalid_key');
+
+  const bad = await json(await call(env, '/admin/api/delete', { method: 'POST', headers, body: { key: 'nope' } }));
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.code, 'bad_request');
+});
+
+// ---- 设备信息上行 / 更新 ----
+
+test('设备升级系统或 App 后，联网校验会同步更新版本信息', async () => {
+  const env = makeEnv();
+  const headers = { authorization: 'Bearer test-admin' };
+  const [key] = await newKey(env);
+
+  const act = await (
+    await call(env, '/api/activate', {
+      method: 'POST',
+      body: {
+        key,
+        device: 'dev-a',
+        info: { brand: 'Redmi', model: '23127PN0CC', android: '15', sdk: 35, app: '2.2.2' },
+      },
+    })
+  ).json();
+  assert.equal(act.ok, true);
+
+  const first = await json(await call(env, '/admin/api/keys', { headers }));
+  const before = first.body.items.find((it) => it.key === key);
+  assert.equal(before.info.android, '15');
+  assert.equal(before.info.app, '2.2.2');
+  assert.ok(before.infoAt > 0, '首次激活上报设备信息时应写入 infoAt');
+
+  const verify = await json(
+    await call(env, '/api/verify', {
+      method: 'POST',
+      body: {
+        key,
+        device: 'dev-a',
+        token: act.token,
+        info: { brand: 'Redmi', model: '23127PN0CC', android: '16', sdk: 36, app: '2.3.0' },
+      },
+    }),
+  );
+  assert.equal(verify.body.ok, true);
+
+  const second = await json(await call(env, '/admin/api/keys', { headers }));
+  const after = second.body.items.find((it) => it.key === key);
+  assert.equal(after.info.android, '16');
+  assert.equal(after.info.sdk, '36');
+  assert.equal(after.info.app, '2.3.0');
+  assert.equal(after.info.brand, 'Redmi');
+  assert.equal(after.info.model, '23127PN0CC');
+  assert.ok(after.infoAt >= before.infoAt);
+});
+
 // ---- 测试辅助：与服务端一致的 base64url / HMAC ----
 
 function b64url(s) {
