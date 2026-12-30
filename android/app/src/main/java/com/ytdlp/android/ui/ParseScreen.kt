@@ -390,12 +390,26 @@ private fun ResultCard(
     // 图集 / 实况图的 BGM 预览：默认静音，点作者行最右侧的小喇叭才循环播放；
     // 实况片段自身的声音保持原样（与 BGM 共存，抖音作品本身也是共存的）。
     val hasBgm = video.isGallery && video.bgmUrl.isNotBlank()
-    var bgmOn by remember(video.id) { mutableStateOf(false) }
+    val bgmOnState = remember(video.id) { mutableStateOf(false) }
+    var bgmOn by bgmOnState
     val bgmPlayer = remember(video.id) { mutableStateOf<ExoPlayer?>(null) }
+
+    // 退到后台（onPause / onStop）时由 MainScreen 的生命周期观察器统一触发停止：
+    // 立刻释放 BGM 播放器，图标同步回到静音态；回到前台不自动续播，用户想听再点喇叭。
+    // 释放后重新播放会从开头开始，避免试听 BGM 在后台持续出声、占用音频解码器。
+    fun releaseBgm() {
+        bgmOnState.value = false
+        val p = bgmPlayer.value ?: return
+        p.playWhenReady = false
+        p.release()
+        bgmPlayer.value = null
+    }
+
     DisposableEffect(video.id) {
+        val unregister = ContentPlaybackCoordinator.register { releaseBgm() }
         onDispose {
-            bgmPlayer.value?.release()
-            bgmPlayer.value = null
+            unregister()
+            releaseBgm()
         }
     }
     fun toggleBgm() {

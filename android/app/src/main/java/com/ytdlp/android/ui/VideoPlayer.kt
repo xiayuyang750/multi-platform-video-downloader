@@ -386,9 +386,13 @@ private fun ExoPlayerView(
         }
     }
 
-    // 离开界面就把播放器释放掉，否则会继续在后台占着解码器和网络连接
+    // 退出前台时统一暂停（视频原生原声立即停止），离开界面时再释放解码器与网络连接
     DisposableEffect(player) {
-        onDispose { player.release() }
+        val unregister = ContentPlaybackCoordinator.register { player.pause() }
+        onDispose {
+            unregister()
+            player.release()
+        }
     }
 
     AndroidView(
@@ -457,7 +461,11 @@ fun LocalPlayerView(path: String, controls: Boolean, modifier: Modifier = Modifi
         }
     }
     DisposableEffect(player) {
-        onDispose { player.release() }
+        val unregister = ContentPlaybackCoordinator.register { player.pause() }
+        onDispose {
+            unregister()
+            player.release()
+        }
     }
 
     AndroidView(
@@ -725,8 +733,14 @@ private fun LiveMotion(
             prepare()
         }
     }
+    // 实况图自带的内置声音（或图集里的 X 视频）与 BGM 可能同时播放，
+    // 退出前台时由统一协调器一起暂停，避免只停 BGM、原声还在响
     DisposableEffect(player) {
-        onDispose { player.release() }
+        val unregister = ContentPlaybackCoordinator.register { player.pause() }
+        onDispose {
+            unregister()
+            player.release()
+        }
     }
 
     val inner = Modifier.aspectRatio(if (ratio > 0f) ratio else 16f / 9f)

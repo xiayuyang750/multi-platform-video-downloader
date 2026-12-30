@@ -125,13 +125,21 @@ fun MainScreen(vm: AppViewModel) {
 
     // 存储权限是跳到系统设置页手动开的，用户回来后必须重新检查一次，
     // 否则引导条会一直挂在那里（哪怕已经授权了）。
+    // 退出前台时统一停掉所有内容音频（BGM / 视频原声 / 实况图内置声音 / 本地预览），
+    // 由 ContentPlaybackCoordinator 统一分发，避免漏掉其中任何一路。
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                vm.refreshStoragePermission()
-                // 跨天后回到前台补一次设备信息上报（当天已报过会直接跳过）
-                vm.reportDeviceInfoIfDue()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    ContentPlaybackCoordinator.pauseAll()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    vm.refreshStoragePermission()
+                    // 跨天后回到前台补一次设备信息上报（当天已报过会直接跳过）
+                    vm.reportDeviceInfoIfDue()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

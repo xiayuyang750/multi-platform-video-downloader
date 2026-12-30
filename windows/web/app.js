@@ -1601,6 +1601,32 @@ document.addEventListener('error', e => {
   }
 }, true);
 
+/* ==================== 退后台停止全部媒体输出 ====================
+ * 与安卓端 ContentPlaybackCoordinator 保持同一行为：页面退出前台
+ * （切到后台标签、窗口失焦、关闭/离开）时停掉当前所有 video / audio，
+ * 避免只停了某一路音源（视频原生原声 / BGM / 实况声音）而其余仍在播放。
+ * 回到前台不自动续播，由用户手动再点播放。
+ */
+function pauseAllMediaOutputs() {
+  document.querySelectorAll('video, audio').forEach(el => {
+    try {
+      if (!el.paused) el.pause();
+    } catch (e) {
+      console.warn('[playback] pause failed:', e);
+    }
+  });
+}
+
+function initPlaybackSuspendOnBackground() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pauseAllMediaOutputs();
+  });
+  document.addEventListener('freeze', pauseAllMediaOutputs);
+  window.addEventListener('pagehide', pauseAllMediaOutputs);
+  window.addEventListener('beforeunload', pauseAllMediaOutputs);
+  window.addEventListener('blur', pauseAllMediaOutputs);
+}
+
 /* ==================== 启动 ==================== */
 async function refreshHistory() {
   const list = await callApi('get_history');
@@ -1618,6 +1644,7 @@ function on(id, event, handler) {
 
 async function boot() {
   initTheme();
+  initPlaybackSuspendOnBackground();
   document.querySelectorAll('.nav-item').forEach(btn => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
