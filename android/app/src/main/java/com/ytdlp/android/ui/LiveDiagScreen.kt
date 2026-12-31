@@ -8,12 +8,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.exifinterface.media.ExifInterface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -85,11 +92,15 @@ data class DiagSample(
     val uris: List<Uri>,
     val note: String,
     val rows: List<MediaRowReport> = emptyList(),
+    /** 这组样本应写入的时间（毫秒）：A 最旧 → E 最新，同组 jpg / mp4 共用 */
+    val timeMs: Long = 0L,
 )
 
 data class DiagGeneration(
     val samples: List<DiagSample>,
     val allColumns: List<String>,
+    /** 时间写入方式与回读校验结果，用于页面提示和报告 */
+    val timeNote: String = "",
 )
 
 /**
@@ -112,14 +123,15 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var checks by remember { mutableStateOf<Map<String, SampleChecks>>(emptyMap()) }
     var nativeAnalysis by remember { mutableStateOf<NativeAnalysis?>(null) }
     var status by remember { mutableStateOf("") }
+    var timeNote by remember { mutableStateOf("") }
     val deviceInfo = remember { runCatching { LiveDiagAnalyzer.collectDeviceInfo(context) }.getOrElse { DiagDeviceInfo(emptyMap(), emptyList()) } }
     val profile = remember { runCatching { DeviceProfileStore.get(context) }.getOrNull() }
 
-    val reportMd = remember(samples, checks, nativeAnalysis) {
-        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportMd(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns)
+    val reportMd = remember(samples, checks, nativeAnalysis, timeNote) {
+        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportMd(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns, timeNote)
     }
-    val reportJson = remember(samples, checks, nativeAnalysis) {
-        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportJson(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns)
+    val reportJson = remember(samples, checks, nativeAnalysis, timeNote) {
+        if (samples.isEmpty() && nativeAnalysis == null) "" else buildReportJson(context, deviceInfo, samples, checks, nativeAnalysis, mediaColumns, timeNote)
     }
 
     // 完整报告要读回这些样本在系统媒体库里的收录情况和字段，所以必须先拿到读取权限。
@@ -152,6 +164,7 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 samples = gen.samples
                 mediaColumns = gen.allColumns
                 checks = emptyMap()
+                timeNote = gen.timeNote
                 status = "已生成 ${gen.samples.count { it.uris.isNotEmpty() }} 组测试样本，请打开系统相册逐个查看。"
             }.onFailure {
                 status = "生成失败：${it.message ?: it.javaClass.simpleName}"
@@ -259,6 +272,7 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     "D：单文件 Motion Photo（XMP + 末尾内嵌 MP4）\n" +
                     "E：单文件 O Live Photo（OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4；OPPO / 一加 / realme 方案）\n\n" +
                     "生成后请打开系统相册，逐个点开 A/B/C/D/E，分别确认：是否显示「动态照片 / 实况」标识、能否长按或点击播放动效、能否编辑/更换封面。回到这里按实际表现勾选，再导出报告。\n\n" +
+                    "样本图片和 A/B/C 的独立视频都会标注 A–E 字母，时间按 A 最旧 → E 最新写入（同组 jpg / mp4 同时间）；D/E 为单文件实况不产生独立视频。部分机型相册不接受自定义时间、也不会把同名图片和视频合并在一起，届时直接按各自画面上的字母辨认样本。\n\n" +
                     "另外可以选择一张该品牌相机拍的原生实况照片，用来解析它的 XMP、EXIF 标记、尾部标记和内嵌 MP4。"
             )
         }
@@ -293,6 +307,10 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
         Card {
             FieldLabel("测试样本")
             Spacer12()
+            if (timeNote.isNotBlank()) {
+                Hint(timeNote)
+                Spacer12()
+            }
             if (samples.isEmpty()) {
                 Hint("还没有生成测试样本。点下方按钮生成后再去系统相册查看。")
             } else {
@@ -400,6 +418,7 @@ fun LiveDiagScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         samples = emptyList()
                         checks = emptyMap()
                         mediaColumns = emptyList()
+                        timeNote = ""
                         status = if (removed >= 0) {
                             "已清理诊断测试文件（$removed 项）。"
                         } else {
@@ -503,85 +522,102 @@ private fun generateSamples(ctx: Context): DiagGeneration {
         val baseMp4 = File(work, "sample.mp4")
         copyAsset(ctx, "live_diag/sample.jpg", baseJpg)
         copyAsset(ctx, "live_diag/sample.mp4", baseMp4)
+        // A/B/C 是“同名双文件”候选，在部分机型上会单独显示为视频条目，
+        // 所以视频画面里也烧上对应字母；D/E 单文件实况仍内嵌原始 sample.mp4。
+        val labeledMp4 = mapOf(
+            "A" to File(work, "sample_A.mp4").also { copyAsset(ctx, "live_diag/sample_A.mp4", it) },
+            "B" to File(work, "sample_B.mp4").also { copyAsset(ctx, "live_diag/sample_B.mp4", it) },
+            "C" to File(work, "sample_C.mp4").also { copyAsset(ctx, "live_diag/sample_C.mp4", it) },
+        )
 
         runCatching { cleanupDiagnosticFiles(ctx) }
 
         val prefix = "$DIAG_PREFIX${runId}_"
         val out = mutableListOf<DiagSample>()
+        val mode = diagTimeMode()
 
-        // v2.2.2：给每个诊断媒体项写入递减的拍摄时间（A 最新 → E 最旧），
-        // 让「最新在前」的系统相册按 A 图、A 视频、B 图、B 视频…D、E 的固定
-        // 顺序展示。此前 datetaken 全为 null、写入都在同一秒，相册并列排序
-        // 不稳定，看起来就像写入顺序乱了。
-        val baseTakenMs = System.currentTimeMillis() - 20_000L
-        var takenSeq = 0
-        fun nextTakenMs(): Long = baseTakenMs - (takenSeq++) * 1000L
+        // 时间顺序：A 最旧 → E 最新，同组 jpg / mp4 共用同一时间。
+        // 取过去 10 分钟到 6 分钟、每组间隔 1 分钟，落在过去且间隔明显，方便相册排序。
+        val baseTakenMs = System.currentTimeMillis() - 10 * 60_000L
+        val groupStepMs = 60_000L
+        fun takenFor(letter: String): Long = baseTakenMs + (letter[0] - 'A') * groupStepMs
+        fun labeled(letter: String): File =
+            labeledJpeg(baseJpg, File(work, "${letter}_labeled.jpg"), letter, takenFor(letter))
 
         // A. 纯同名双文件，不写任何厂商字段
         out += runCatching {
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.jpg", "image/jpeg", baseJpg, nextTakenMs())
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.mp4", "video/mp4", baseMp4, nextTakenMs())
+            val taken = takenFor("A")
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.jpg", "image/jpeg", labeled("A"), taken, mode)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}A_pair.mp4", "video/mp4", labeledMp4.getValue("A"), taken, mode)
             DiagSample(
                 "A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段",
                 listOf("${prefix}A_pair.jpg", "${prefix}A_pair.mp4"), listOf(img, vid), "已写入相册",
+                timeMs = taken,
             )
-        }.getOrElse { e -> DiagSample("A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段", emptyList(), emptyList(), failNote(e)) }
+        }.getOrElse { e -> DiagSample("A", "A · 纯同名双文件", "图片 + 同名 mp4，不写任何厂商字段", emptyList(), emptyList(), failNote(e), timeMs = takenFor("A")) }
 
         // B. 同名双文件 + 尝试写 live_photo 字段
         out += runCatching {
+            val taken = takenFor("B")
             val stamp = liveStamp(1)
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.jpg", "image/jpeg", baseJpg, nextTakenMs())
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.mp4", "video/mp4", baseMp4, nextTakenMs())
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.jpg", "image/jpeg", labeled("B"), taken, mode)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}B_field.mp4", "video/mp4", labeledMp4.getValue("B"), taken, mode)
             val r1 = trySetLivePhoto(ctx, img, stamp)
             val r2 = trySetLivePhoto(ctx, vid, stamp)
             DiagSample(
                 "B", "B · 同名双文件 + live_photo 字段", "尝试写系统媒体库的 live_photo 字段；无此列会标注不可用",
                 listOf("${prefix}B_field.jpg", "${prefix}B_field.mp4"), listOf(img, vid),
                 "live_photo 图片=$r1；视频=$r2",
+                timeMs = taken,
             )
-        }.getOrElse { e -> DiagSample("B", "B · 同名双文件 + live_photo 字段", "尝试写系统媒体库的 live_photo 字段；无此列会标注不可用", emptyList(), emptyList(), failNote(e)) }
+        }.getOrElse { e -> DiagSample("B", "B · 同名双文件 + live_photo 字段", "尝试写系统媒体库的 live_photo 字段；无此列会标注不可用", emptyList(), emptyList(), failNote(e), timeMs = takenFor("B")) }
 
         // C. 同名双文件 + vivo 尾段 + live_photo 字段
         out += runCatching {
+            val taken = takenFor("C")
             val stamp = liveStamp(2)
-            val cJpg = File(work, "C_vivo.jpg")
-            baseJpg.copyTo(cJpg, overwrite = true)
+            val cJpg = labeled("C")
             LivePhotoSynth.appendVivoTail(cJpg, stamp)
-            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.jpg", "image/jpeg", cJpg, nextTakenMs())
-            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.mp4", "video/mp4", baseMp4, nextTakenMs())
+            val img = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.jpg", "image/jpeg", cJpg, taken, mode)
+            val vid = insertMedia(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${prefix}C_vivo.mp4", "video/mp4", labeledMp4.getValue("C"), taken, mode)
             val r1 = trySetLivePhoto(ctx, img, stamp)
             val r2 = trySetLivePhoto(ctx, vid, stamp)
             DiagSample(
                 "C", "C · 同名双文件 + vivo 尾段 + live_photo", "vivo / iQOO 当前方案",
                 listOf("${prefix}C_vivo.jpg", "${prefix}C_vivo.mp4"), listOf(img, vid),
                 "已追加 vivo 尾段；live_photo 图片=$r1；视频=$r2",
+                timeMs = taken,
             )
-        }.getOrElse { e -> DiagSample("C", "C · 同名双文件 + vivo 尾段 + live_photo", "vivo / iQOO 当前方案", emptyList(), emptyList(), failNote(e)) }
+        }.getOrElse { e -> DiagSample("C", "C · 同名双文件 + vivo 尾段 + live_photo", "vivo / iQOO 当前方案", emptyList(), emptyList(), failNote(e), timeMs = takenFor("C")) }
 
         // D. 单文件 Motion Photo（XMP + 末尾内嵌 MP4）
         out += runCatching {
+            val taken = takenFor("D")
             val dFile = File(work, "D_motion.jpg")
-            LivePhotoSynth.embed(baseJpg, baseMp4, dFile)
-            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}D_motion.jpg", "image/jpeg", dFile, nextTakenMs())
+            LivePhotoSynth.embed(labeled("D"), baseMp4, dFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}D_motion.jpg", "image/jpeg", dFile, taken, mode)
             DiagSample(
                 "D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）",
                 listOf("${prefix}D_motion.jpg"), listOf(uri), "已写入相册（单文件）",
+                timeMs = taken,
             )
-        }.getOrElse { e -> DiagSample("D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）", emptyList(), emptyList(), failNote(e)) }
+        }.getOrElse { e -> DiagSample("D", "D · 单文件 Motion Photo", "JPEG 内嵌 MP4 + XMP 声明（Google 规范）", emptyList(), emptyList(), failNote(e), timeMs = takenFor("D")) }
 
         // E. 单文件 O Live Photo（OPPO / 一加 / realme 方案）
         out += runCatching {
+            val taken = takenFor("E")
             val eFile = File(work, "E_oppo.jpg")
-            LivePhotoSynth.embedOppo(baseJpg, baseMp4, eFile)
-            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}E_oppo.jpg", "image/jpeg", eFile, nextTakenMs())
+            LivePhotoSynth.embedOppo(labeled("E"), baseMp4, eFile)
+            val uri = insertMedia(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${prefix}E_oppo.jpg", "image/jpeg", eFile, taken, mode)
             DiagSample(
                 "E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）",
                 listOf("${prefix}E_oppo.jpg"), listOf(uri), "已写入相册（单文件）",
+                timeMs = taken,
             )
-        }.getOrElse { e -> DiagSample("E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）", emptyList(), emptyList(), failNote(e)) }
+        }.getOrElse { e -> DiagSample("E", "E · 单文件 O Live Photo", "OpCamera XMP + EXIF 标记 + MPF + 末尾内嵌 MP4（OPPO / 一加 / realme 方案）", emptyList(), emptyList(), failNote(e), timeMs = takenFor("E")) }
 
         var allColumns: List<String> = emptyList()
-        val withRows = out.map { s ->
+        fun refreshRows(src: List<DiagSample>): List<DiagSample> = src.map { s ->
             val rows = s.uris.mapIndexed { index, uri ->
                 val label = if (s.uris.size > 1) (if (index == 0) "图片" else "视频") else "媒体项"
                 val row = queryMediaRow(ctx, label, uri)
@@ -590,7 +626,26 @@ private fun generateSamples(ctx: Context): DiagGeneration {
             }
             s.copy(rows = rows)
         }
-        return DiagGeneration(withRows, allColumns)
+
+        var withRows = refreshRows(out)
+        var (timeOk, timeDetail) = checkTimeOrder(withRows)
+        var retried = false
+        if (!timeOk && withRows.any { it.timeMs > 0L }) {
+            // 品牌预判没覆盖到的新 ROM / 未知品牌：统一按“提交后再写一次”兜底重试
+            withRows.forEach { s ->
+                if (s.timeMs > 0L) {
+                    s.uris.forEach { uri -> runCatching { applyTimestampsAfterCommit(ctx, uri, s.timeMs) } }
+                }
+            }
+            withRows = refreshRows(withRows)
+            val second = checkTimeOrder(withRows)
+            timeOk = second.first
+            timeDetail = second.second
+            retried = true
+        }
+        val note = "时间写入方式：${mode.label}${if (retried) "（已兜底二次写回）" else ""}；" +
+            "A→E 从旧到新回读${if (timeOk) "生效" else "未生效"}（$timeDetail）"
+        return DiagGeneration(withRows, allColumns, note)
     } finally {
         runCatching { work.deleteRecursively() }
     }
@@ -602,16 +657,96 @@ private fun copyAsset(ctx: Context, path: String, dst: File) {
     }
 }
 
+private enum class DiagTimeMode(val label: String, val postUpdate: Boolean) {
+    INSERT_ONLY("插入时写入（datetaken + date_modified）", false),
+    POST_UPDATE("插入后二次写回（datetaken + date_modified + date_added）", true),
+}
+
+/**
+ * 按品牌 / 系统版本自适应选择时间写入方式：
+ * - OPPO 系（OPPO / 一加 / realme）Android 15 及以下（如 ColorOS 15 的 Reno11 5G）插入时写入即可；
+ * - OPPO 系 Android 16 及以上（如 realme UI 7.0 的真我 GT Neo 5 SE）实测插入时 datetaken 被清空、
+ *   date_added / date_modified 被改成同一入库秒，需要在清 IS_PENDING 后再写回一次；
+ * - 其他品牌先按插入时写入，若回读顺序不生效会自动兜底二次写回。
+ */
+private fun diagTimeMode(): DiagTimeMode {
+    val ids = listOf(Build.MANUFACTURER, Build.BRAND).map { it.trim().lowercase(Locale.ROOT) }
+    val oplus = ids.any { it in setOf("oppo", "oneplus", "realme", "oplus") }
+    return if (oplus && Build.VERSION.SDK_INT >= 36) DiagTimeMode.POST_UPDATE else DiagTimeMode.INSERT_ONLY
+}
+
+/** 复制底图并叠上 A–E 字母标识，同时写入 EXIF 拍摄时间（部分机型媒体库按 EXIF 抽取 datetaken） */
+private fun labeledJpeg(src: File, dst: File, letter: String, takenMs: Long): File {
+    val bmp = BitmapFactory.decodeFile(src.absolutePath) ?: throw IOException("读取诊断底图失败")
+    val canvasBmp = bmp.copy(Bitmap.Config.ARGB_8888, true) ?: bmp
+    if (canvasBmp !== bmp) bmp.recycle()
+    val canvas = Canvas(canvasBmp)
+    val w = canvasBmp.width.toFloat()
+    val h = canvasBmp.height.toFloat()
+    val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = w * 0.34f
+        textAlign = Paint.Align.CENTER
+        color = Color.WHITE
+    }
+    val band = Paint().apply { color = Color.argb(150, 0, 0, 0) }
+    canvas.drawRect(0f, h * 0.5f - text.textSize * 0.72f, w, h * 0.5f + text.textSize * 0.72f, band)
+    val baseline = h * 0.5f - (text.descent() + text.ascent()) / 2f
+    canvas.drawText(letter, w * 0.5f, baseline, text)
+    dst.outputStream().use { os -> canvasBmp.compress(Bitmap.CompressFormat.JPEG, 92, os) }
+    canvasBmp.recycle()
+    runCatching {
+        val exif = ExifInterface(dst.absolutePath)
+        val formatted = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(takenMs))
+        exif.setAttribute(ExifInterface.TAG_DATETIME, formatted)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, formatted)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, formatted)
+        exif.saveAttributes()
+    }
+    return dst
+}
+
+/** 清 IS_PENDING 后再次写回时间；date_added 可能不可写，失败时退回只写前两项 */
+private fun applyTimestampsAfterCommit(ctx: Context, uri: Uri, takenAtMs: Long) {
+    val base = ContentValues().apply {
+        put("datetaken", takenAtMs)
+        put(MediaStore.MediaColumns.DATE_MODIFIED, takenAtMs / 1000L)
+    }
+    val withAdded = ContentValues(base).apply {
+        put(MediaStore.MediaColumns.DATE_ADDED, takenAtMs / 1000L)
+    }
+    runCatching { ctx.contentResolver.update(uri, withAdded, null, null) }
+        .onFailure { runCatching { ctx.contentResolver.update(uri, base, null, null) } }
+}
+
+private fun effectiveTakenMs(row: MediaRowReport): Long? {
+    fun longOf(key: String): Long? = row.related[key]?.trim()?.toLongOrNull()
+    longOf("datetaken")?.takeIf { it > 0L }?.let { return it }
+    longOf("date_modified")?.takeIf { it > 0L }?.let { return it * 1000L }
+    longOf("date_added")?.takeIf { it > 0L }?.let { return it * 1000L }
+    return null
+}
+
+/** 回读 A–E 五组样本的拍摄时间，要求严格递增（A 最旧 → E 最新） */
+private fun checkTimeOrder(samples: List<DiagSample>): Pair<Boolean, String> {
+    val ordered = samples.sortedBy { it.key }
+    val vals = ordered.map { s -> s.key to s.rows.firstOrNull()?.let(::effectiveTakenMs) }
+    val keysOk = ordered.map { it.key } == listOf("A", "B", "C", "D", "E")
+    val ok = keysOk && vals.all { it.second != null } &&
+        vals.zipWithNext().all { (a, b) -> (b.second ?: 0L) > (a.second ?: 0L) }
+    return ok to vals.joinToString(" ") { (k, v) -> "$k=${v ?: "?"}" }
+}
+
 private fun insertMedia(
     ctx: Context, collection: Uri, displayName: String, mime: String, src: File,
-    takenAtMs: Long,
+    takenAtMs: Long, mode: DiagTimeMode,
 ): Uri {
     val resolver = ctx.contentResolver
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
         put(MediaStore.MediaColumns.MIME_TYPE, mime)
         put(MediaStore.MediaColumns.RELATIVE_PATH, ALBUM_REL)
-        // 固定写入拍摄时间（毫秒）与修改时间（秒），相册排序才有稳定依据
+        // 写入拍摄时间（毫秒）与修改时间（秒）；部分 ROM 会忽略，由模式与回读兜底
         put("datetaken", takenAtMs)
         put(MediaStore.MediaColumns.DATE_MODIFIED, takenAtMs / 1000L)
         put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -622,6 +757,7 @@ private fun insertMedia(
             src.inputStream().use { input -> input.copyTo(out) }
         } ?: throw IOException("打不开输出流：$displayName")
         resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        if (mode.postUpdate) applyTimestampsAfterCommit(ctx, uri, takenAtMs)
     } catch (e: Exception) {
         runCatching { resolver.delete(uri, null, null) }
         throw e
@@ -709,10 +845,11 @@ private fun buildReportMd(
     checks: Map<String, SampleChecks>,
     native: NativeAnalysis?,
     mediaColumns: List<String>,
+    timeNote: String = "",
 ): String {
     val sb = StringBuilder()
     sb.appendLine("水印工坊 实况策略诊断报告")
-    sb.appendLine("报告版本: 2")
+    sb.appendLine("报告版本: 3")
     sb.appendLine("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
     sb.appendLine("应用: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
     sb.appendLine("厂商/品牌/型号/设备: ${Build.MANUFACTURER} / ${Build.BRAND} / ${Build.MODEL} / ${Build.DEVICE}")
@@ -725,6 +862,7 @@ private fun buildReportMd(
     if (device.galleries.isEmpty()) sb.appendLine("  （未匹配到常见相册包）")
     device.galleries.forEach { sb.appendLine("  ${it.pkg}: versionName=${it.versionName}, versionCode=${it.versionCode}") }
     sb.appendLine("当前自动策略: ${runCatching { DeviceProfileStore.get(ctx).summary }.getOrDefault("未知")}")
+    if (timeNote.isNotBlank()) sb.appendLine("时间顺序校验: $timeNote")
     sb.appendLine("MediaStore 全部列(${mediaColumns.size}): ${mediaColumns.joinToString(",")}")
     sb.appendLine("测试样本目录: $ALBUM_REL")
     if (native != null) {
@@ -759,9 +897,10 @@ private fun buildReportJson(
     checks: Map<String, SampleChecks>,
     native: NativeAnalysis?,
     mediaColumns: List<String>,
+    timeNote: String = "",
 ): String {
     val root = JSONObject()
-    root.put("schemaVersion", 2)
+    root.put("schemaVersion", 3)
     root.put("timestamp", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date()))
     root.put("appVersionName", BuildConfig.VERSION_NAME)
     root.put("appVersionCode", BuildConfig.VERSION_CODE)
@@ -786,6 +925,7 @@ private fun buildReportJson(
         }
     })
     root.put("autoStrategy", profileSummary(ctx))
+    root.put("timeOrderCheck", timeNote)
     root.put("mediaStoreColumns", JSONArray(mediaColumns))
     root.put("nativeSample", native?.toJson() ?: JSONObject.NULL)
     root.put("samples", JSONArray().apply {
