@@ -501,7 +501,7 @@ fun SettingsScreen(
                         "微博：正文 / 头条用内置浏览器，视频页走 yt-dlp。\n" +
                         "快手：分享页直取视频 / 图集（实况仅保存静态图）；公众号：网页直读。\n" +
                         "X（推特）：备用链路，无需 Cookie。\n" +
-                        "B站 / YouTube：yt-dlp 解析，分轨流下载后由 ffmpeg 合流。\n" +
+                        "B站 / YouTube：yt-dlp 解析，分轨流下载后由 ffmpeg 合流，YouTube 画质解锁使用内置 JS 运行时。\n" +
                         "Instagram / TikTok：yt-dlp 解析，需要导入 Cookie。"
                 )
             )
@@ -521,10 +521,7 @@ fun SettingsScreen(
             FieldLabel("关于")
             Spacer12()
             Hint(
-                "解析与下载：抖音走公开接口，小红书用内置浏览器，快手直取分享页，" +
-                    "微博正文用浏览器 / 视频页走 yt-dlp，X 走备用链路，其余平台由内置 yt-dlp 解析；" +
-                    "合流使用内置 ffmpeg，YouTube 画质解锁使用内置 JS 运行时。\n" +
-                    "实况图：vivo / iQOO、小米 / 红米 / POCO 已验证；OPPO / 一加 / realme 按 ColorOS 方案适配，" +
+                "实况图：vivo / iQOO、小米 / 红米 / POCO 已验证；OPPO / 一加 / realme 按 ColorOS 方案适配，" +
                     "其他品牌保守保存为同名图片 + 视频两个文件，不保证系统相册都识别为动态照片。\n" +
                     "相册写入权限只用于保存文件；应用只读取你主动选择的素材，不会遍历相册。\n" +
                     "反馈渠道打不开时可发邮件到 ${FEEDBACK_MAIL}。\n" +
